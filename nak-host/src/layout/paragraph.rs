@@ -534,13 +534,13 @@ impl LayoutSolver {
         self.calculate_content_clip(index)
     }
 
-    // @INVARIANT An element's own text precedes its children, so its own text fragments sit at the start of its span. A run
-    // listed only for its padding or its shadow has an empty clip and paints no text, so it shows no line.
+    // @INVARIANT An element's own text precedes its children, so its own text fragments sit at the start of its span.
     #[cold]
     #[inline(never)]
-    pub(super) fn for_each_visible_fragment<M: FontMetrics>(
+    pub(super) fn for_each_fragment<M: FontMetrics>(
         &self,
         index: usize,
+        clip: ClipRect,
         metrics: &mut M,
         on_line: &mut dyn FnMut(&mut M::Size, ElementLine<'_>),
     ) {
@@ -548,10 +548,9 @@ impl LayoutSolver {
         let LayoutNodeScratch {
             cursor_x: origin_x,
             cursor_y: origin_y,
-            clip_rect: clip,
             ..
         } = self.solved_nodes()[root];
-        if clip.is_empty() || self.solved_nodes()[index].clip_rect.is_empty() {
+        if clip.is_empty() {
             return;
         }
         let text = self.frame_text(index);

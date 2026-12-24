@@ -2770,7 +2770,7 @@ fn ctrl_a_selects_the_whole_page_without_its_button_labels_and_stays_inside_an_e
     assert!(between.trim().is_empty(), "{between:?}");
 
     shell.apply_shell_action(item_id(ADDRESS_ID_NAME, 0), 1280, 800);
-    shell.address_edit_mut().unwrap().place_caret(0, false);
+    shell.bar_edit_mut().unwrap().place_caret(0, false);
     shell.select_all_text();
     assert_eq!(shell.collect_text_to_copy().as_deref(), Some(files.address(0)));
 
@@ -3550,7 +3550,7 @@ fn a_new_view_opens_with_its_address_in_edit_and_enter_loads_into_it() {
     assert!(find_shell_rect(&shell, item_id(ADDRESS_ID_NAME, 1)).is_some());
     assert!(find_shell_rect(&shell, item_id(ADDRESS_ID_NAME, 0)).is_none());
 
-    shell.address_edit_mut().unwrap().insert(files.address(1));
+    shell.bar_edit_mut().unwrap().insert(files.address(1));
     shell.open_address(1280, 800);
     assert_eq!(collect_addresses(&shell), [files.address(0), files.address(1)]);
     assert!(shell.address_edit().is_none());
@@ -3591,7 +3591,7 @@ fn a_press_on_the_address_of_another_pane_makes_it_active_and_edits_its_address(
     let mut frame = FrameBuffers::new();
     shell.render_opening_frame(1280, 800);
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
-    shell.address_edit_mut().unwrap().insert("typed");
+    shell.bar_edit_mut().unwrap().insert("typed");
     frame.draw(&mut shell);
     let rect = find_shell_rect(&shell, item_id(ADDRESS_ID_NAME, 0)).unwrap();
     let on_address = PhysicalPosition::new(f64::from(rect.x + 20), f64::from(rect.y + 4));
@@ -3667,7 +3667,7 @@ fn a_press_acts_where_it_lands_when_the_pointer_moves_before_the_next_frame() {
     let mut shell = Shell::new(View::from_page(HostPage::Home));
     shell.render_opening_frame(1280, 800);
     shell.apply_shell_action(item_id(ADDRESS_ID_NAME, 0), 1280, 800);
-    let edit = shell.address_edit_mut().unwrap();
+    let edit = shell.bar_edit_mut().unwrap();
     edit.insert("nak://example.test/an/address/long/enough/to/drag/across");
     buffers.draw(&mut shell);
     let field = find_shell_rect(&shell, item_id(ADDRESS_ID_NAME, 0)).unwrap();
@@ -3703,14 +3703,14 @@ fn the_address_keeps_its_scroll_when_the_caret_moves_inside_it_and_shows_the_tex
     shell.apply_shell_action(item_id(ADDRESS_ID_NAME, 0), 1280, 800);
     let segment = "segment/";
     let address = format!("nak://example.test/{}", segment.repeat(40));
-    shell.address_edit_mut().unwrap().insert(&address);
+    shell.bar_edit_mut().unwrap().insert(&address);
     buffers.draw(&mut shell);
-    let at_end = shell.build_focused_address().unwrap();
+    let at_end = shell.build_focused_bar().unwrap();
     assert!(at_end.scroll_x > 0);
-    let edit = shell.address_edit_mut().unwrap();
+    let edit = shell.bar_edit_mut().unwrap();
     edit.place_caret(at_end.caret - segment.len(), false);
     buffers.draw(&mut shell);
-    assert_eq!(shell.build_focused_address().unwrap().scroll_x, at_end.scroll_x);
+    assert_eq!(shell.build_focused_bar().unwrap().scroll_x, at_end.scroll_x);
 
     let field = find_shell_rect(&shell, item_id(ADDRESS_ID_NAME, 0)).unwrap();
     let on_field = [field.x + field.w / 2, field.y + field.h / 2].map(f64::from);
@@ -4468,7 +4468,7 @@ fn the_window_bar_at_1250_ends_where_the_body_starts_and_keeps_its_tabs_and_its_
     for _ in 0..7 {
         shell.apply_shell_action(NEW_TAB, 1600, 1000);
     }
-    shell.close_address_edit();
+    shell.close_bar_edit();
     assert!(shell.set_scale(1250));
     shell.open_popover = Some(ShellPopover::Menu);
     let mut buffers = FrameBuffers::new();
@@ -4496,7 +4496,7 @@ fn the_pane_the_divider_and_the_thumb_at_1250_lie_on_their_device_rects_and_a_pr
         1280,
         800,
     );
-    shell.close_address_edit();
+    shell.close_bar_edit();
     assert!(shell.set_scale(1250));
     let mut buffers = FrameBuffers::new();
     buffers.draw_at(&mut shell, 1600, 1000);
@@ -4544,7 +4544,7 @@ fn a_scale_change_keeps_every_scroll_in_place_ends_the_glides_and_reaches_the_vi
     let mut shell = Shell::new(View::from_page(HostPage::Home));
     shell.render_opening_frame(1280, 800);
     shell.focus_address();
-    shell.address_edit_mut().unwrap().set_scroll([300, 0]);
+    shell.bar_edit_mut().unwrap().set_scroll([300, 0]);
     shell.apply_shell_action(NEW_TAB, 1280, 800);
     shell.load_into_view(
         0,
@@ -4560,7 +4560,7 @@ fn a_scale_change_keeps_every_scroll_in_place_ends_the_glides_and_reaches_the_vi
     shell.apply_pointer_move(PhysicalPosition::new(640.0, 400.0));
     shell.view_mut(0).scroll_root_to(OFF_GRID_SCROLL_Y);
     buffers.draw(&mut shell);
-    shell.address_edit_mut().unwrap().set_scroll([200, 0]);
+    shell.bar_edit_mut().unwrap().set_scroll([200, 0]);
     assert!(shell.scroll(MouseScrollDelta::LineDelta(0.0, -3.0), Instant::now()));
     let destination = shell.view(0).calculate_root_destination();
     assert!(destination > OFF_GRID_SCROLL_Y);
@@ -5440,7 +5440,7 @@ fn a_failed_drop_on_another_pane_leaves_no_typed_text_in_its_bar() {
     let mut shell = Shell::new(View::from_page(HostPage::Home));
     shell.render_opening_frame(1280, 800);
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
-    shell.address_edit_mut().unwrap().insert("typed");
+    shell.bar_edit_mut().unwrap().insert("typed");
     let missing = env::temp_dir().join(format!("nak-drop-{}-missing.nak", process::id()));
     drop_files(&mut shell, 300.0, 400.0, &[missing]);
     assert_eq!(shell.tab().active_view, 0);
@@ -5609,7 +5609,7 @@ fn a_middle_click_on_a_tab_closes_that_tab_and_on_a_view_closes_nothing() {
     assert_eq!(serials, [1, 2]);
     assert_eq!(shell.tab().serial, 2);
 
-    shell.close_address_edit();
+    shell.close_bar_edit();
     frame.draw(&mut shell);
     shell.apply_pointer_move(find_view_margin(&shell));
     shell.apply_mouse_button(MouseButton::Middle, true, Instant::now(), 1280, 800);
@@ -5674,13 +5674,13 @@ fn the_view_keys_leave_the_guest_running_and_ctrl_w_closes_views_then_tabs_then_
     assert_eq!(collect_addresses(&shell), [guest, home, home, guest]);
     assert_eq!(read_guest_frame(&shell), guest_frame);
     apply(&mut shell, item_id(ADDRESS_ID_NAME, 1));
-    shell.address_edit_mut().unwrap().insert(typed);
+    shell.bar_edit_mut().unwrap().insert(typed);
     apply(&mut shell, OPEN_IN_NEW_TAB);
     assert_eq!(collect_addresses(&shell), [typed]);
     assert_eq!(shell.tabs[0].views[1].format_address(), home);
     assert!(shell.tabs[0].views[1].address_draft.is_none());
     apply(&mut shell, item_id(ADDRESS_ID_NAME, 0));
-    shell.address_edit_mut().unwrap().insert(guest);
+    shell.bar_edit_mut().unwrap().insert(guest);
     apply(&mut shell, OPEN_IN_NEW_VIEW);
     assert_eq!(collect_addresses(&shell), [typed, guest]);
     apply(&mut shell, OPEN_IN_NEW_TAB);
@@ -6370,7 +6370,7 @@ fn a_right_press_on_the_stopped_pane_of_a_split_makes_it_active() {
     let mut shell = open_workspace_guest(&files, "showcase");
     let mut buffers = FrameBuffers::new();
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
-    shell.close_address_edit();
+    shell.close_bar_edit();
     buffers.draw(&mut shell);
     assert_eq!(shell.tab().active_view, 1);
     stop_view_with_panic(&mut shell, &mut buffers, 0);
@@ -7123,7 +7123,7 @@ fn input_the_guest_receives_sets_the_push_activation_and_a_navigation_of_the_hos
     set_activation(&mut shell, false);
     type_into_bar(&mut shell, "a");
     shell.apply_ime(&Ime::Commit("b".to_owned()));
-    shell.close_address_edit();
+    shell.close_bar_edit();
     shell.apply_scroll_key(&Key::Named(PageDown), Instant::now());
     shell.apply_shell_action(ZOOM_IN, 1280, 800);
     assert!(!has_activation(&shell), "a key of the bar, a scroll key or a shortcut");
@@ -8099,7 +8099,7 @@ fn a_zoom_slider_of_the_settings_page_shows_its_drag_and_applies_it_on_release_a
         assert_eq!(shell.settings.dragged_zoom, None);
         release_left(&mut shell);
         assert_eq!(shell.settings.values.default_zoom_pct, ZOOM_STEPS[0]);
-        shell.close_address_edit();
+        shell.close_bar_edit();
         shell.select_tab(0);
         show_slider(&mut shell, &mut buffers);
     }
@@ -10224,7 +10224,8 @@ fn a_pane_keeps_its_zoom_through_a_reload_an_address_and_a_dropped_file_and_new_
     assert_eq!(read_zoom(shell.view(0)), zoomed);
 
     let edit = TextEdit::new(HostPage::Licenses.address(), usize::MAX, false, false);
-    shell.mode = Mode::EditingAddress {
+    shell.mode = Mode::EditingBar {
+        field: BarField::Address,
         edit,
         is_dragging: false,
     };
@@ -10364,7 +10365,7 @@ fn the_badge_shows_only_on_a_zoomed_pane_and_its_click_resets_that_pane() {
     let mut shell = Shell::new(View::from_page(HostPage::Home));
     shell.render_opening_frame(1280, 800);
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
-    shell.close_address_edit();
+    shell.close_bar_edit();
     shell.activate_view(0);
     assert!(shell.zoom_view(1, 125));
     let mut buffers = FrameBuffers::new();
@@ -11911,7 +11912,7 @@ fn a_press_that_switches_the_tabs_keeps_the_tooltip_of_the_pressed_tab_quiet() {
     let mut buffers = FrameBuffers::new();
     let mut shell = open_licenses_panes(0);
     shell.apply_shell_action(NEW_TAB, 1280, 800);
-    shell.close_address_edit();
+    shell.close_bar_edit();
     buffers.draw(&mut shell);
     let first = find_shell_rect(&shell, item_id(TAB_ID_NAME, shell.tabs[0].serial)).unwrap();
     let [x, y] = [first.x + first.w / 2, first.y + first.h / 2];
@@ -13326,7 +13327,7 @@ fn open_licenses_panes(added_views: usize) -> Shell {
         let licenses = View::from_page(HostPage::Licenses);
         shell.load_into_view(index, Ok(licenses), HistoryWrite::Push, 1280, 800);
     }
-    shell.close_address_edit();
+    shell.close_bar_edit();
     shell
 }
 
@@ -14139,7 +14140,7 @@ fn measure_shell_frame(name: &str, scale_permille: u16, [window_w, window_h]: [u
         let licenses = View::from_page(HostPage::Licenses);
         shell.load_into_view(index, Ok(licenses), HistoryWrite::Push, window_w, window_h);
     }
-    shell.close_address_edit();
+    shell.close_bar_edit();
     let mut buffers = FrameBuffers::new();
     let pointer_y = f64::from(window_h) / 50.0;
     let mut frames = 0;
@@ -14599,7 +14600,7 @@ fn a_letter_or_a_commit_of_the_ime_puts_a_held_frame_on_screen_and_lands_in_the_
     shell.focus_address();
     assert!(!shell.ready_view_for_key(0, &Key::Character("x".into())));
     shell.apply_ime(&Ime::Commit("x".to_owned()));
-    shell.close_address_edit();
+    shell.close_bar_edit();
     assert!(shell.view(0).find_hold_until_us().is_some());
     assert_eq!(shell.view(0).format_title(), "Shown");
     let read_field = |shell: &Shell| {
@@ -14826,7 +14827,12 @@ fn app_mode_draws_the_app_over_the_whole_window_and_leaves_the_keys_of_the_shell
         ShellAction::FocusAddress,
     ];
     assert!(off.into_iter().all(|action| shell.find_action_id(action).is_none()));
-    let kept = [ShellAction::Back, ShellAction::Forward, ShellAction::DevTools];
+    let kept = [
+        ShellAction::Back,
+        ShellAction::Forward,
+        ShellAction::DevTools,
+        ShellAction::Find,
+    ];
     assert!(kept.into_iter().all(|action| shell.find_action_id(action).is_some()));
     shell.record_modifiers(ModifiersState::ALT | ModifiersState::SHIFT);
     let left = PhysicalKey::Code(KeyCode::ArrowLeft);
@@ -15065,7 +15071,8 @@ fn open_through_bar(shell: &mut Shell, text: &str) {
 }
 
 fn type_into_bar(shell: &mut Shell, text: &str) {
-    shell.mode = Mode::EditingAddress {
+    shell.mode = Mode::EditingBar {
+        field: BarField::Address,
         edit: TextEdit::new(text, usize::MAX, false, false),
         is_dragging: false,
     };
@@ -15436,6 +15443,7 @@ fn a_link_to_an_app_file_of_a_folder_loads_by_its_name_and_the_load_skips_a_file
 mod bundle_app;
 mod context_menu;
 mod documents;
+mod find;
 mod folders;
 mod pages;
 mod publisher_lifecycle;

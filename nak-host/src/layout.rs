@@ -35,6 +35,7 @@ use bytemuck::{Pod, Zeroable};
 pub(crate) use deterministic_fonts::DeterministicAtlas;
 #[cfg(any(test, fuzzing))]
 pub(crate) use deterministic_fonts::DeterministicFonts;
+pub use find::{MAX_MATCHES, PageFind, TextMatch};
 use nak_abi::element::{
     A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, A11Y_PASSWORD, A11Y_READ_ONLY, A11Y_TAKES_POINTER,
     A11Y_TAKES_RIGHT_CLICK, A11Y_TOGGLED, A11Y_TOOLTIP_WHEN_CUT, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END,
@@ -92,6 +93,7 @@ mod anchor;
 mod app_colors;
 #[cfg(any(test, fuzzing))]
 mod deterministic_fonts;
+mod find;
 #[cfg(any(test, fuzzing))]
 pub(crate) mod fuzz;
 mod paragraph;
@@ -1185,7 +1187,7 @@ impl NodeRect {
     }
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TextPos {
     pub element_index: usize,
     pub byte_offset: usize,
@@ -2091,6 +2093,7 @@ pub struct LayoutSolver {
     compact             : Box<CompactState>,
     cq_walk             : Box<CqWalk>,
     paragraphs          : Box<ParagraphLines>,
+    page_find           : Option<Box<PageFind>>,
     /// The palette of a frame the Host writes, and the focus ring and the selection fill of every frame.
     theme               : &'static Theme,
 
@@ -2540,6 +2543,9 @@ impl LayoutSolver {
         (self.encoded_draws).resize(self.frame.encoded_pictures.len(), [0; 2]);
         let preedit = mem::take(&mut self.preedit);
         if n == 0 {
+            if let Some(find) = &mut self.page_find {
+                find.clear_matches();
+            }
             return TargetSolve::default();
         }
         // @INVARIANT Paragraph marks must run on host-emitted elements before scale conversion copies them. Host pages
@@ -2621,6 +2627,9 @@ impl LayoutSolver {
             }
             self.measure_key = Some(measure_key);
             self.place_key = None;
+            if let Some(find) = &mut self.page_find {
+                find.mark_stale();
+            }
         }
         let place_key = PlaceKey {
             view_rect,
@@ -2639,9 +2648,13 @@ impl LayoutSolver {
                 self.place_elements::<false>(place_key);
             }
             if !self.frame.scroll_containers.is_empty() || scrolls.target().is_some() {
-                applied = self.anchor_scroll_containers(scrolls, has_measured, place_key, focused_field);
+                let metrics = &mut fonts.metrics;
+                applied = self.anchor_scroll_containers(scrolls, has_measured, place_key, focused_field, metrics);
             }
             self.place_key = Some(place_key);
+        }
+        if self.page_find.is_some() {
+            self.search_page(&mut fonts.metrics);
         }
         if let Some(focus) = focused_field
             && let Some(index) = self.find_field_index(focus.id)
@@ -5769,6 +5782,9 @@ impl LayoutSolver {
         let preedit_underline_h = i64::from(to_device_size(PREEDIT_UNDERLINE_PX, scale_permille));
         let selected_range = selection.and_then(|selection| selection.to_range(n));
         let selection_color = self.theme.selection;
+        if let Some(find) = &mut self.page_find {
+            find.clear_shown();
+        }
         if let Some(hot_index) = hot_index {
             self.collect_hover_chain(hot_index);
         }
@@ -5889,6 +5905,22 @@ impl LayoutSolver {
                 && (element.text_color & 0xFF) != 0
                 && !self_clip.is_empty()
             {
+                let text_clip = if self.frame.inline_kinds.is_empty() {
+                    self.calculate_content_clip(i)
+                } else {
+                    self.find_text_clip(i)
+                };
+                if self.page_find.is_some() {
+                    self.emit_matches(
+                        i,
+                        text_clip,
+                        &mut fonts.metrics,
+                        out_primitives,
+                        &mut written,
+                        &mut dropped,
+                        &mut remaining_pixels,
+                    );
+                }
                 let text = self.element_text(i);
                 let selected_bytes = match focus {
                     Some(focus) => focus.to_range(text),
@@ -5902,11 +5934,6 @@ impl LayoutSolver {
                     .filter(|composed| composed.index == i)
                     .map(|composed| composed.preedit.clone());
                 let mut caret_rect = None;
-                let text_clip = if self.frame.inline_kinds.is_empty() {
-                    self.calculate_content_clip(i)
-                } else {
-                    self.find_text_clip(i)
-                };
                 let text_color = element.text_color;
                 let decorations = element.font_size & FONT_DECORATION_BITS;
                 let box_kind = GpuPrimitive::pack_kind_and_offset(PRIM_KIND_BOX, 0);
@@ -5930,7 +5957,7 @@ impl LayoutSolver {
                 let text_from = written;
                 let mut drawn_marks = 0u64;
                 let text_primitives = &mut out_primitives[..text_room];
-                self.for_each_visible_element_line(i, metrics, |size, line| {
+                self.for_each_element_line(i, text_clip, metrics, |size, line| {
                     let mut is_slot_full = written == text_primitives.len();
                     let mut write = |rect, color, kind_and_offset| {
                         let drawn = write_flat_primitive(
@@ -5945,25 +5972,8 @@ impl LayoutSolver {
                         (written == text_primitives.len(), drawn)
                     };
                     let line_end = line.byte_offset + line.text.len();
-                    let measure_span = |size: &mut M::Size, bytes: &Range<usize>| {
-                        let start = bytes.start.max(line.byte_offset);
-                        let end = bytes.end.min(line.end_byte());
-                        (start < end).then(|| {
-                            let [start_x, end_x] = match line.ellipsis {
-                                Some(ellipsis) if end > line_end => {
-                                    let start_x = if start >= line_end {
-                                        ellipsis.x
-                                    } else {
-                                        line.measure_to(size, start)
-                                    };
-                                    [start_x, ellipsis.end_x]
-                                }
-                                _ => [line.measure_to(size, start), line.measure_to(size, end)],
-                            };
-                            (line.start_x + start_x, end_x - start_x)
-                        })
-                    };
-                    let selection_span = (selected_bytes.as_ref()).and_then(|bytes| measure_span(size, bytes));
+                    let selection_span = (selected_bytes.as_ref())
+                        .and_then(|bytes| line.measure_span(bytes, |byte| line.measure_to(size, byte)));
                     if let Some((box_x, box_w)) = selection_span {
                         let selection_box = ClipRect::from_rect_i64(box_x, line.top_y, box_w, line.line_h);
                         drawn_marks += write(selection_box, selection_color, box_kind).1;
@@ -6025,7 +6035,8 @@ impl LayoutSolver {
                         }
                     }
 
-                    let preedit_span = preedit.as_ref().and_then(|bytes| measure_span(size, bytes));
+                    let preedit_span = (preedit.as_ref())
+                        .and_then(|bytes| line.measure_span(bytes, |byte| line.measure_to(size, byte)));
                     if let Some((box_x, box_w)) = preedit_span {
                         let underline_y = line.top_y + line.line_h - preedit_underline_h;
                         let underline = ClipRect::from_rect_i64(box_x, underline_y, box_w, preedit_underline_h);
@@ -6976,19 +6987,31 @@ impl LayoutSolver {
         &self,
         index: usize,
         metrics: &mut M,
+        on_line: impl FnMut(&mut M::Size, ElementLine<'_>),
+    ) {
+        // A run listed only for its padding or its shadow has an empty clip and paints no text, so it shows no line
+        if !self.solved_nodes()[index].clip_rect.is_empty() {
+            self.for_each_element_line(index, self.find_text_clip(index), metrics, on_line);
+        }
+    }
+
+    fn for_each_element_line<M: FontMetrics>(
+        &self,
+        index: usize,
+        clip: ClipRect,
+        metrics: &mut M,
         mut on_line: impl FnMut(&mut M::Size, ElementLine<'_>),
     ) {
         if self.frame.has_inline_kind(index, PARAGRAPH_FLOW) {
-            self.for_each_visible_fragment(index, metrics, &mut on_line);
+            self.for_each_fragment(index, clip, metrics, &mut on_line);
+            return;
+        }
+        if clip.is_empty() {
             return;
         }
         let element = self.frame.elements()[index];
         let flags = element.layout_flags;
         let scratch = self.solved_nodes()[index];
-        let clip = self.calculate_content_clip(index);
-        if clip.is_empty() {
-            return;
-        }
         let font_size = resolve_font_size(element.font_size);
         let size = self.find_text_size(index, metrics);
         let line_h = i64::from(size.line_height());
@@ -7386,6 +7409,27 @@ impl ElementLine<'_> {
             }
             None => measure_unwrapped_text(size, prefix, true).w.into(),
         }
+    }
+
+    #[inline]
+    fn measure_span(&self, bytes: &Range<usize>, mut measure_to: impl FnMut(usize) -> i64) -> Option<(i64, i64)> {
+        let line_end = self.byte_offset + self.text.len();
+        let start = bytes.start.max(self.byte_offset);
+        let end = bytes.end.min(self.end_byte());
+        (start < end).then(|| {
+            let [start_x, end_x] = match self.ellipsis {
+                Some(ellipsis) if end > line_end => {
+                    let start_x = if start >= line_end {
+                        ellipsis.x
+                    } else {
+                        measure_to(start)
+                    };
+                    [start_x, ellipsis.end_x]
+                }
+                _ => [measure_to(start), measure_to(end)],
+            };
+            (self.start_x + start_x, end_x - start_x)
+        })
     }
 
     fn end_byte(&self) -> usize {

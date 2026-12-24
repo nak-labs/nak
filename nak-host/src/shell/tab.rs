@@ -2,6 +2,7 @@
 
 use std::mem;
 
+use super::BarField;
 use crate::layout::ClipRect;
 use crate::pages::HostPage;
 use crate::scale::to_device_px;
@@ -25,15 +26,15 @@ const THREE_SPLITS: [ThreeSplit; 5] = [
 
 #[rustfmt::skip]
 pub(super) struct Tab {
-    pub(super) serial            : u32,
-    pub(super) views             : Vec<View>,
-    pub(super) active_view       : usize,
-    pub(super) open_error        : Option<OpenError>,
-    pub(super) has_address_focus : bool,
-    two_split                    : TwoSplit,
-    three_split                  : ThreeSplit,
-    dividers                     : [u16; 2],
-    three_col_dividers           : [u16; 2],
+    pub(super) serial      : u32,
+    pub(super) views       : Vec<View>,
+    pub(super) active_view : usize,
+    pub(super) open_error  : Option<OpenError>,
+    pub(super) focused_bar : Option<BarField>,
+    two_split              : TwoSplit,
+    three_split            : ThreeSplit,
+    dividers               : [u16; 2],
+    three_col_dividers     : [u16; 2],
 }
 
 impl Tab {
@@ -43,7 +44,7 @@ impl Tab {
             views: vec![view],
             active_view: 0,
             open_error: None,
-            has_address_focus: false,
+            focused_bar: None,
             two_split: TwoSplit::Columns,
             three_split: ThreeSplit::LeftMain,
             dividers: [DIVIDER_CENTER; 2],

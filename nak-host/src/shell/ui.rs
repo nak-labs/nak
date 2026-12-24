@@ -2,18 +2,20 @@
 
 use std::borrow::Cow;
 
+use super::devtools::format_count;
 use super::shortcuts::{ShellAction, find_shortcut_label};
 use super::tab::{MAX_VIEWS, OpenError, Tab};
-use super::{AddressPreview, BAR_HEIGHT, BODY_PADDING, ShellPopover, ViewportSize, is_bar_always_shown};
-use crate::glyphs::{KEYBOARD_ICON_TEXT, TextMetrics, UPDATE_ICON_TEXT};
-use crate::layout::{ClipRect, LayoutSolver, measure_text_width};
+use super::{AddressPreview, BAR_HEIGHT, BODY_PADDING, BarField, ShellPopover, ViewportSize};
+use crate::glyphs::{CHEVRON_UP_ICON_TEXT, KEYBOARD_ICON_TEXT, TextMetrics, UPDATE_ICON_TEXT};
+use crate::layout::{ClipRect, LayoutSolver, MAX_MATCHES, PageFind, measure_text_width};
 use crate::net::RemoteAddress;
 use crate::pages::{pick_key_colors, write_key, write_key_dots};
 use crate::pins::{KeyStatus, PublisherKey, SameKey};
 use crate::renderer::CLEAR_RGBA;
 use crate::scale::{to_device_font_size, to_device_px, to_device_size, to_logical_offset, to_logical_size};
+use crate::scroll::SCROLLBAR_BAND_PX;
 use crate::text_edit::TextEdit;
-use crate::view::{BarReveal, View};
+use crate::view::View;
 use nak_abi::element::{DISABLED_ID, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_PX_MASK};
 use nak_abi::icon;
 use nak_ui::{
@@ -38,6 +40,20 @@ pub(super) const VIEW_CLOSE_ID_NAME: &str = "view_close";
 pub(super) const RESUME_ID_NAME: &str = "resume";
 pub(super) const ZOOM_RESET_ID_NAME: &str = "zoom_reset";
 pub(super) const KEY_ID_NAME: &str = "key";
+pub(super) const FIND_ID_NAME: &str = "find";
+pub(super) const FIND_NEXT_ID_NAME: &str = "find_next";
+pub(super) const FIND_PREVIOUS_ID_NAME: &str = "find_previous";
+pub(super) const FIND_CASE_ID_NAME: &str = "find_case";
+pub(super) const FIND_CLOSE_ID_NAME: &str = "find_close";
+pub(super) const FIND_COUNT_ID_NAME: &str = "find_count";
+pub(super) const FIND_BAR_ID_NAMES: [&str; 6] = [
+    FIND_ID_NAME,
+    FIND_NEXT_ID_NAME,
+    FIND_PREVIOUS_ID_NAME,
+    FIND_CASE_ID_NAME,
+    FIND_CLOSE_ID_NAME,
+    FIND_BAR_ID_NAME,
+];
 pub(super) const COPY_KEY: u64 = id("copy_key");
 pub(super) const KEY_PANEL: u64 = id("key_panel");
 pub(super) const MENU: u64 = id("menu");
@@ -57,6 +73,7 @@ pub(super) const ITEM_COPY: u64 = id("item_copy");
 pub(super) const ITEM_PASTE: u64 = id("item_paste");
 pub(super) const ITEM_PASTE_AND_GO: u64 = id("item_paste_and_go");
 pub(super) const ITEM_SELECT_ALL: u64 = id("item_select_all");
+pub(super) const ITEM_FIND: u64 = id("item_find");
 pub(super) const ITEM_OPEN_LINK_TAB: u64 = id("item_open_link_tab");
 pub(super) const ITEM_OPEN_LINK_VIEW: u64 = id("item_open_link_view");
 pub(super) const ITEM_COPY_LINK: u64 = id("item_copy_link");
@@ -85,17 +102,25 @@ pub(super) const DISMISS_OPEN_ERROR: u64 = id("dismiss_open_error");
 pub(super) const CORNER_BOX_FONT_PX: u16 = 14;
 pub(super) const CORNER_BOX_PADDING_X: u16 = 6;
 pub(super) const CORNER_BOX_PADDING_Y: u16 = 4;
+/// The field, `Match case`, the counter and three buttons in a row.
+pub(super) const FIND_BAR_WIDTH: u16 =
+    2 * BAR_PADDING_X + FIND_FIELD_WIDTH + FIND_COUNT_WIDTH + 4 * BUTTON_HEIGHT + 5 * BAR_GAP;
 // The window bar and the View bars take the pointer by `.takes_pointer()` and the menu by its kind as a top layer, which keeps
 // hover and clicks away from the View underneath. These three ids are the nonzero ids the shell hit test reads over them, and
 // the code does not compare them. A banner carries the id the UI builder gives every banner
 pub(super) const VIEW_BAR: u64 = id("view_bar");
 pub(super) const BAR: u64 = id("bar");
+const FIND_BAR_ID_NAME: &str = "find_bar";
 const MENU_PANEL: u64 = id("menu_panel");
 const KEY_PANEL_MAX_WIDTH: u16 = 332;
 const KEY_PANEL_GAP: u16 = 10;
 const KEY_TARGET_GAP: u16 = 6;
 const BAR_PADDING_Y: u16 = (BAR_HEIGHT - BUTTON_HEIGHT) / 2;
 const BAR_GAP: u16 = 4;
+const FIND_FIELD_WIDTH: u16 = 224;
+const FIND_FIELD_MIN_WIDTH: u16 = 96;
+// The room of `100 000/100 000+`, the longest value
+const FIND_COUNT_WIDTH: u16 = 124;
 const TAB_ROW_BUTTONS: u32 = 5;
 const TAB_ROW_GAPS: u32 = 6;
 const TAB_MAX_WIDTH: u32 = 220;
@@ -287,9 +312,8 @@ pub(super) fn write_cells(
     ui: &mut Ui<&mut LayoutSolver>,
     tab: &Tab,
     rects: &[ClipRect; 4],
-    edited: Option<&str>,
-    revealed_view: Option<usize>,
-    always_shows_address_bar: bool,
+    edited: Option<(BarField, &str)>,
+    shown_bars: [bool; 4],
     has_search_engine: bool,
     is_app_mode: bool,
     spinner_steps: &[Option<usize>; 4],
@@ -299,7 +323,6 @@ pub(super) fn write_cells(
     ui.element(Style::new().expand_w().expand_h());
     for (index, &rect) in rects.iter().enumerate().take(tab.views.len()) {
         let edited = edited.filter(|_| index == tab.active_view);
-        let is_revealed = revealed_view == Some(index);
         let popover = key_popover
             .filter(|&(_, view_index)| view_index == index)
             .map(|(popover, _)| popover);
@@ -309,8 +332,7 @@ pub(super) fn write_cells(
             index,
             rect,
             edited,
-            is_revealed,
-            always_shows_address_bar,
+            shown_bars[index],
             has_search_engine,
             is_app_mode,
             spinner_steps[index],
@@ -628,9 +650,8 @@ fn write_cell(
     tab: &Tab,
     index: usize,
     rect: ClipRect,
-    edited: Option<&str>,
-    is_revealed: bool,
-    always_shows_address_bar: bool,
+    edited: Option<(BarField, &str)>,
+    shows_bar: bool,
     has_search_engine: bool,
     is_app_mode: bool,
     spinner_step: Option<usize>,
@@ -638,19 +659,12 @@ fn write_cell(
     tooltips: &mut BarTips,
 ) {
     let view = &tab.views[index];
+    let find_edited = |field| edited.filter(|edited| edited.0 == field).map(|edited| edited.1);
     let banner = view.build_banner();
     let open_error = tab.open_error.as_ref().filter(|_| index == tab.active_view);
     let load_banner = view.load_banner();
     let search_offer = view.find_search_offer().filter(|_| has_search_engine && !is_app_mode);
     let has_banners = open_error.is_some() || banner.is_some() || load_banner.is_some();
-    let shows_bar = !is_app_mode
-        && (is_bar_always_shown(view, always_shows_address_bar)
-            || edited.is_some()
-            || is_revealed
-            || has_banners
-            || view.has_pending_load()
-            || popover.is_some()
-            || view.bar_reveal != BarReveal::None);
     let cell = Style::new()
         .overlay()
         .offset(rect.min_x, rect.min_y)
@@ -659,7 +673,26 @@ fn write_cell(
     ui.device_px_container(cell, |ui| {
         if shows_bar {
             let is_closable = tab.views.len() > 1;
-            write_view_bar(ui, index, view, edited, is_closable, spinner_step, popover, tooltips);
+            write_view_bar(
+                ui,
+                index,
+                view,
+                find_edited(BarField::Address),
+                is_closable,
+                spinner_step,
+                popover,
+                tooltips,
+            );
+        }
+        if let Some(find) = view.solver().page_find() {
+            let width = to_logical_size(rect.width().into(), ui.sink_mut(()).scale_permille());
+            let width = width.saturating_sub(SCROLLBAR_BAND_PX.into());
+            let place = Style::new().row().expand_w().pad_right(SCROLLBAR_BAND_PX);
+            let place = if view.is_find_left { place } else { place.end_main() };
+            ui.container(place, |ui| {
+                let width = width.min(FIND_BAR_WIDTH.into()) as u16;
+                write_find_bar(ui, index, find, find_edited(BarField::Find), width, tooltips);
+            });
         }
         if !has_banners {
             return;
@@ -834,6 +867,95 @@ fn write_view_bar(
             });
         }
     });
+}
+
+fn write_find_bar(
+    ui: &mut Ui<&mut LayoutSolver>,
+    index: usize,
+    find: &PageFind,
+    edited: Option<&str>,
+    width: u16,
+    tooltips: &mut BarTips,
+) {
+    let theme = ui.sink_mut(()).theme();
+    let palette = ui.palette;
+    let to_id = |name: &str| item_id(name, index as u32);
+    let bar = Style::new()
+        .row()
+        .center_cross()
+        .w(width)
+        .h(BAR_HEIGHT)
+        .pad_xy(BAR_PADDING_X, BAR_PADDING_Y)
+        .gap(BAR_GAP)
+        .bg(theme.bar)
+        .border(palette.border, 1)
+        .id(to_id(FIND_BAR_ID_NAME))
+        .takes_pointer();
+    ui.container(bar, |ui| {
+        let field = (ui.style_text_field(to_id(FIND_ID_NAME)))
+            .min_w(FIND_FIELD_MIN_WIDTH)
+            .bg(theme.address_field);
+        let field = if edited.is_some() {
+            field.border(palette.accent, 1)
+        } else {
+            field
+        };
+        ui.text_field_copy(field, edited.unwrap_or(&find.query));
+
+        let variant = if find.matches_case {
+            Variant::Secondary
+        } else {
+            Variant::Ghost
+        };
+        let case = to_id(FIND_CASE_ID_NAME);
+        let anchor = ui.element_count();
+        let toggle = ui.style_button(case, variant).w(BUTTON_HEIGHT).pad(0);
+        ui.text(toggle, "Aa");
+        write_tooltip(ui, tooltips, anchor, case, || {
+            format_action_tooltip("Match case", ShellAction::MatchCase)
+        });
+
+        let is_missing = find.count() == 0 && !find.query.is_empty();
+        let color = if is_missing { palette.danger } else { palette.text };
+        let counter = Style::new()
+            .w(FIND_COUNT_WIDTH)
+            .no_select()
+            .font_size(MENU_FONT_PX)
+            .text_color(color)
+            .id(to_id(FIND_COUNT_ID_NAME));
+        ui.text(counter, format_match_count(find).as_str());
+
+        let steps = [
+            (FIND_PREVIOUS_ID_NAME, CHEVRON_UP_ICON_TEXT, "Previous match", true),
+            (FIND_NEXT_ID_NAME, icon_text(icon::CHEVRON_DOWN), "Next match", false),
+        ];
+        for (name, glyph, label, is_backward) in steps {
+            let tooltip = to_id(name);
+            let step = if find.count() > 0 { tooltip } else { DISABLED_ID };
+            let anchor = ui.element_count();
+            let button = ui.style_icon_button(step, Variant::Ghost);
+            ui.text(button, glyph);
+            write_tooltip(ui, tooltips, anchor, tooltip, || {
+                format_action_tooltip(label, ShellAction::StepFind { is_backward })
+            });
+        }
+        let close = to_id(FIND_CLOSE_ID_NAME);
+        let anchor = ui.element_count();
+        ui.icon_button(close, icon::CLOSE, Variant::Ghost);
+        write_tooltip(ui, tooltips, anchor, close, || "Close (Esc)".into());
+    });
+}
+
+fn format_match_count(find: &PageFind) -> String {
+    if find.query.is_empty() {
+        return String::new();
+    }
+    if find.count() == 0 {
+        return "No results".into();
+    }
+    let [active, count] = [find.active_rank(), find.count()].map(|number| format_count(number as u64));
+    let more = if find.count() == MAX_MATCHES { "+" } else { "" };
+    format!("{active}/{count}{more}")
 }
 
 fn write_key_popover(

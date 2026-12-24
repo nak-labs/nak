@@ -9,8 +9,9 @@ const APP_WAIT: Duration = LOAD_WAIT;
 const POLL_WAIT: Duration = Duration::from_millis(5);
 
 // Catches a failure page for a reload of the server that falls between the image of an app and its asset index, with a
-// longer or a shorter index after it, a retry that takes the page on screen away from a Reload, and a client that asks a
-// server whose index is always of another build again and again
+// longer or a shorter index after it, a retry that takes the page on screen away from a Reload, and a client that asks
+// a server whose index is always of another build again and again. Also an answer that takes the keys out of the find
+// field
 #[test]
 fn a_server_that_reloads_between_an_image_and_its_index_gives_the_new_app_and_a_second_time_the_failure() {
     build_guests();
@@ -65,7 +66,12 @@ fn a_server_that_reloads_between_an_image_and_its_index_gives_the_new_app_and_a_
 
     assert!(run_load(&mut shell, 1), "the first load of a tab");
     shell.reload_view(0, 1280, 800);
+    shell.open_find(0);
     assert!(run_load(&mut shell, 1), "a Reload over a running app");
+    assert!(
+        shell.focused_bar() == Some(BarField::Find),
+        "the find field keeps the keys"
+    );
     shell.reload_view(0, 1280, 800);
     assert!(!run_load(&mut shell, 2), "a second mismatch in a row fails the View");
     let banner = shell.view(0).build_banner().unwrap().text;

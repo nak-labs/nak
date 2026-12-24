@@ -160,6 +160,8 @@ pub enum ScrollTarget {
         id: u64,
         align: ScrollAlign,
     },
+    /// The active match of the find bar, brought to the middle of its containers when it is out of sight.
+    ActiveMatch,
 }
 
 impl ScrollTarget {

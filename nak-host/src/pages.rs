@@ -454,6 +454,9 @@ const SHORTCUT_GROUPS: [ShortcutGroup; 4] = [
         title: "Page",
         shortcuts: &[
             ("Ctrl+L",            "Focus address bar"),
+            ("Ctrl+F",            "Find in page, also Ctrl+Shift+F"),
+            ("F3 or Ctrl+G",      "Next match, with Shift previous"),
+            ("Alt+C",             "Match case in find bar"),
             ("Alt+Enter",         "Open address in new tab"),
             ("Shift+Alt+Enter",   "Open address in new view"),
             ("F5 or Ctrl+R",      "Reload view"),

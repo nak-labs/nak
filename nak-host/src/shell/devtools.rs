@@ -456,6 +456,21 @@ pub(super) fn write_inspector_boxes(ui: &mut Ui<&mut LayoutSolver>, view: &View,
     write_box_at(ui, pane.intersect(solver.node_clip(element_index)), clip_border);
 }
 
+pub(super) fn format_count(count: u64) -> String {
+    let digits = count.to_string();
+    if digits.len() < GROUPED_DIGITS {
+        return digits;
+    }
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(' ');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
 pub(super) fn format_hex(bytes: &[u8]) -> String {
     let mut hex = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -1218,21 +1233,6 @@ fn format_us(us: f64) -> String {
 
 fn format_ms(us: f64) -> String {
     format!("{:.2} ms", us / 1000.0)
-}
-
-fn format_count(count: u64) -> String {
-    let digits = count.to_string();
-    if digits.len() < GROUPED_DIGITS {
-        return digits;
-    }
-    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push(' ');
-        }
-        grouped.push(digit);
-    }
-    grouped
 }
 
 fn format_size(bytes: u64) -> String {

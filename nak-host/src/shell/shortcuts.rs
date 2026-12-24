@@ -10,6 +10,15 @@ const ANY: Chord = Chord {
     alt: None,
     shift: None,
 };
+const PLAIN: Chord = Chord {
+    control: Some(false),
+    alt: Some(false),
+    shift: Some(false),
+};
+const SHIFT: Chord = Chord {
+    shift: Some(true),
+    ..PLAIN
+};
 const CONTROL: Chord = Chord {
     control: Some(true),
     alt: Some(false),
@@ -38,7 +47,7 @@ const ALT_SHIFT: Chord = Chord {
 };
 // @INVARIANT The first row that matches a key wins, so a row with Shift comes before the same key with either
 #[rustfmt::skip]
-const SHORTCUTS: [Shortcut; 21] = [
+const SHORTCUTS: [Shortcut; 25] = [
     shortcut(ANY,            ShortcutKey::Named(NamedKey::F5),         ShellAction::Reload,                           "F5"),
     shortcut(ANY,            ShortcutKey::Named(NamedKey::F12),        ShellAction::DevTools,                         "F12"),
     shortcut(CONTROL_SHIFT,  ShortcutKey::Named(NamedKey::Tab),        ShellAction::CycleTab { is_backward: true },   "Ctrl+Shift+Tab"),
@@ -60,14 +69,18 @@ const SHORTCUTS: [Shortcut; 21] = [
     shortcut(CONTROL_SHIFT,  ShortcutKey::Letter("w", KeyCode::KeyW),  ShellAction::CloseTab,                         "Ctrl+Shift+W"),
     shortcut(CONTROL,        ShortcutKey::Letter("w", KeyCode::KeyW),  ShellAction::CloseView,                        "Ctrl+W"),
     shortcut(CONTROL,        ShortcutKey::Letter("l", KeyCode::KeyL),  ShellAction::FocusAddress,                     "Ctrl+L"),
+    shortcut(CONTROL,        ShortcutKey::Letter("f", KeyCode::KeyF),  ShellAction::Find,                             "Ctrl+F"),
+    shortcut(SHIFT,          ShortcutKey::Named(NamedKey::F3),         ShellAction::StepFind { is_backward: true },   "Shift+F3"),
+    shortcut(PLAIN,          ShortcutKey::Named(NamedKey::F3),         ShellAction::StepFind { is_backward: false },  "F3"),
+    shortcut(ALT_ALONE,      ShortcutKey::Letter("c", KeyCode::KeyC),  ShellAction::MatchCase,                        "Alt+C"),
 ];
-// Ctrl+R reloads too, after F5, so the label of a reload stays F5
-const SECOND_RELOAD: Shortcut = shortcut(
-    CONTROL,
-    ShortcutKey::Letter("r", KeyCode::KeyR),
-    ShellAction::Reload,
-    "Ctrl+R",
-);
+// The second keys of an action come after the table, so a tooltip names the first ones
+#[rustfmt::skip]
+const SECOND_SHORTCUTS: [Shortcut; 3] = [
+    shortcut(CONTROL,       ShortcutKey::Letter("r", KeyCode::KeyR), ShellAction::Reload,                          "Ctrl+R"),
+    shortcut(CONTROL_SHIFT, ShortcutKey::Letter("g", KeyCode::KeyG), ShellAction::StepFind { is_backward: true },  "Ctrl+Shift+G"),
+    shortcut(CONTROL_ALONE, ShortcutKey::Letter("g", KeyCode::KeyG), ShellAction::StepFind { is_backward: false }, "Ctrl+G"),
+];
 
 /// The actions a shortcut runs. A tab, a View and a split take their ids from the state of the shell.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -88,12 +101,15 @@ pub(super) enum ShellAction {
     CloseTab,
     CloseView,
     FocusAddress,
+    Find,
+    StepFind { is_backward: bool },
+    MatchCase,
 }
 
 /// The action of the first shortcut that `event` with `modifiers` matches.
 pub(super) fn find_shortcut_action(event: &KeyEvent, modifiers: ModifiersState) -> Option<ShellAction> {
     (SHORTCUTS.iter())
-        .chain([&SECOND_RELOAD])
+        .chain(&SECOND_SHORTCUTS)
         .find(|shortcut| shortcut.chord.matches(modifiers) && shortcut.key.matches(event))
         .map(|shortcut| shortcut.action)
 }

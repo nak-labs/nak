@@ -157,7 +157,7 @@ pub enum AppTheme {
 
 /// An app that keeps its author's colors under every `AppTheme`.
 pub struct KeptApp {
-    /// App identifier returned by `View::calculate_app_color_id`.
+    /// App identifier returned by `View::calculate_app_hash`.
     pub id: String,
     pub name: String,
 }
@@ -287,7 +287,7 @@ impl ThemeDraft {
 
 /// App currently displaying live colors from the theme editor.
 pub struct LiveApp {
-    /// App identifier returned by `View::calculate_app_color_id`.
+    /// App identifier returned by `View::calculate_app_hash`.
     pub id: String,
     pub name: String,
     /// Kept copy of the edited theme last pushed to the app, set by `follow_live_app`.
@@ -484,7 +484,7 @@ impl SettingsState {
     }
 
     /// Returns the theme applied to `app`, or `None` when it keeps its author's colors. `app` is the id from
-    /// `View::calculate_app_color_id`.
+    /// `View::calculate_app_hash`.
     pub fn find_app_theme(&self, app: &str) -> Option<&'static Theme> {
         if let Some(live) = self.live_app.as_ref().filter(|live| live.id == app) {
             return live.theme;

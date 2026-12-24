@@ -2365,7 +2365,7 @@ fn scroll_into_view_includes_all_lines_of_wrapped_link() {
     let [_, y, _, h] = rect_of(&solver, LINK);
     let last = shown[shown.len() - 1];
     assert_eq!([y, y + h], [top + shown[0].top, top + last.top + last.h]);
-    let offsets = solver.calculate_into_view_offsets(link, [false; 2], |record| record.offset);
+    let offsets = solver.calculate_into_view_offsets(link, None, [false; 2], |record| record.offset);
     assert_eq!(offsets[0].offset[VERTICAL], y + h - VIEW_H);
 }
 

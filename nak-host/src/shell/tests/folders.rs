@@ -127,8 +127,8 @@ fn folder_opens_first_page_unless_apps_exist_without_index() {
     wait_for_text(&mut shell, &mut FrameBuffers::new(), "the index");
 }
 
-// Catches mixed folders omitting documents, document rows failing to open or return via Back, and filters leaving empty
-// section titles or searching the percent-encoded name of a document.
+// Catches mixed folders omitting documents, document rows failing to open or return via Back, filters leaving empty
+// section titles or searching the percent-encoded name of a document, and a Reload that closes the find bar.
 #[test]
 fn folder_catalog_lists_and_opens_documents_under_apps() {
     build_guests();
@@ -160,6 +160,9 @@ fn folder_catalog_lists_and_opens_documents_under_apps() {
     assert_eq!(read_rows(&shell), [documents, links[3]]);
     shell.view_mut(0).set_catalog_filter("20");
     assert!(read_rows(&shell).is_empty());
+    shell.open_find(0);
+    shell.reload_view(0, 1280, 800);
+    assert!(shell.view(0).solver().page_find().is_some());
 }
 
 // Catches a large menu parsed in the same frame as a heavy page exceeding frame fuel or arena limits.

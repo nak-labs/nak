@@ -1230,6 +1230,21 @@ fn measure_paragraph_page_solve_again_one_pixel_narrower() {
     );
 }
 
+// Each solve at another width searches the whole page again
+#[test]
+#[ignore]
+fn measure_paragraph_page_solve_again_with_an_open_find_bar() {
+    let mut solver = build_paragraph_page();
+    solver.open_find("line gets".to_owned(), false, None);
+    measure_solve_again(
+        "1 MB of paragraphs with an open find bar, search and Passes 2..4, 1280 and 1279 px, top",
+        solver,
+        [VIEW_W, VIEW_W - 1],
+        [0, 0],
+        POINTERS_OUTSIDE,
+    );
+}
+
 #[test]
 #[ignore]
 fn measure_paragraph_page_solve_again_at_another_scroll() {

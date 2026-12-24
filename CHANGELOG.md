@@ -2,6 +2,7 @@
 
 ### Added
 
+- **Find in page** (`Ctrl+F`, or `Ctrl+Shift+F`, with `F3`/`Ctrl+G` and `Alt+C` for `Match case`) in every page and app, ignoring accents and capitals, matching across bold runs and links, and keeping the active match selected after `Esc`
 - **Restart** button on `about:updates` after an update, which starts the new version with the same options and closes the tabs of that window
 - **Theme for apps** in `about:settings` (off by default) to recolor apps with a chosen theme while keeping text readable and pictures unchanged, plus **Keep the colors of this app** in an app's right-click menu
 - **Edit colors** in the `Elements` tab of DevTools, opening the theme editor beside a running app so each change shows live, plus **Paste Rust code** in the editor to start from a `Palette` copied from source

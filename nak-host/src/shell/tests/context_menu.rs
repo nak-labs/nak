@@ -30,7 +30,7 @@ fn a_right_press_opens_the_menu_of_the_app_and_its_item_runs_with_the_menu_close
 fn esc_a_press_outside_or_in_another_pane_a_loss_of_focus_an_item_part_and_a_failed_reload_take_the_menu_away() {
     let (mut shell, mut buffers, files) = open_fixture("context_menu_closings");
     shell.apply_shell_action(NEW_VIEW, 1280, 800);
-    shell.close_address_edit();
+    shell.close_bar_edit();
     let pane = shell.calculate_view_rects()[1];
     for closing in ["esc", "outside", "focus", "part", "pane", "link", "reload"] {
         press_right_on(&mut shell, &mut buffers, WATCHED);

@@ -1,10 +1,12 @@
 //! Ancestor scroll walk that brings a focused element, `#fragment` target, or guest scroll request into sight during
 //! layout, stopping at any enclosing top layer so overlays do not scroll the page behind them.
 
-use std::mem;
 use std::ops::Range;
+use std::{iter, mem};
 
-use super::{HOST_HIDDEN, LayoutSolver, PlaceKey, ScrollContainer, is_top_layer, top_layer::lies_in};
+use super::{
+    FontMetrics, HOST_HIDDEN, LayoutSolver, NodeRect, PlaceKey, ScrollContainer, is_top_layer, top_layer::lies_in,
+};
 use crate::scale::rescale_device_px;
 use crate::scroll::{
     HORIZONTAL, LANDED_AXIS, SCROLL_BITS, SavedScroll, ScrollOffset, ScrollStates, ScrollTarget, TOP_FRAGMENT_ID,
@@ -24,25 +26,25 @@ impl LayoutSolver {
         })
     }
 
-    /// Computes target scroll offsets for each scrollable ancestor of `index` up to an enclosing top layer, aligning each
-    /// axis to the start edge when `starts[axis]` is `true` and to the nearest edge otherwise. A scrollable top layer is
-    /// the outermost container walked, and a top-layer root itself moves zero containers. Subtracts the inset of stuck
-    /// sticky headers that can cover `index` so the target lands clear of them, using `read_offset` as each container's
-    /// starting position.
+    /// Computes the scroll offsets that bring `index` into each scrollable ancestor up to an enclosing top layer, aligning
+    /// each axis to the start edge when `starts[axis]` is `true` and to the nearest edge otherwise. A `centered` rect, a part
+    /// of `index`, takes its place and goes to the middle when it is out of sight, and an `index` that scrolls counts too. A
+    /// scrollable top layer is the outermost container walked, and a top-layer root itself moves zero containers. Subtracts
+    /// the inset of stuck sticky headers that can cover `index` so the target lands clear of them, using `read_offset` as
+    /// each container's starting position.
     pub fn calculate_into_view_offsets(
         &self,
         index: usize,
+        centered: Option<NodeRect>,
         starts: [bool; 2],
         read_offset: impl Fn(&ScrollContainer) -> [i32; 2],
     ) -> Vec<ScrollOffset> {
         let mut offsets = Vec::new();
         let elements = self.frame.elements();
-        let rect = self.node_rect(index);
+        let rect = centered.unwrap_or_else(|| self.node_rect(index));
         let mut places = [rect.x, rect.y].map(i64::from);
         let lengths = [rect.w, rect.h].map(i64::from);
-        let mut at = index;
-        while at != 0 && !is_top_layer(elements[at].layout_flags) {
-            at = elements[at].parent_index as usize;
+        for at in self.climb_layer(index).skip(usize::from(centered.is_none())) {
             if (elements[at].layout_flags & SCROLL_BITS) == 0 {
                 continue;
             }
@@ -64,7 +66,9 @@ impl LayoutSolver {
                 let range_length = (box_length - start_cover - end_cover).max(0);
                 let start = places[axis] - (current[axis] - placed);
                 let past_end = start + lengths[axis] - (range_start + range_length);
-                let delta = if starts[axis] || start < range_start {
+                let delta = if centered.is_some() && (start < range_start || past_end > 0) {
+                    range_start - start + ((range_length - lengths[axis]) / 2).max(0)
+                } else if starts[axis] || start < range_start {
                     range_start - start
                 } else if past_end > 0 {
                     -past_end.min(start - range_start)
@@ -80,14 +84,27 @@ impl LayoutSolver {
         offsets
     }
 
+    // The element and its ancestors up to the top layer it lies in, since the parent of a top layer is its anchor
+    pub(super) fn climb_layer(&self, index: usize) -> impl Iterator<Item = usize> {
+        let elements = self.frame.elements();
+        iter::successors(Some(index), |&at| {
+            (at != 0 && !is_top_layer(elements[at].layout_flags)).then(|| elements[at].parent_index as usize)
+        })
+    }
+
     // @INVARIANT The target of `scrolls` moves the records between the correction by the anchors and the choice of the next
     // anchors, so the correction does not undo it, and a moved record chooses its anchor at the place the target gave it.
     // A fragment whose element is absent does not move a container and stays armed, and an element the guest asked for
     // clears with its solve, found or missing
-    pub(super) fn apply_scroll_target(&mut self, scrolls: &ScrollStates, placed: PlaceKey) -> Option<TargetOutcome> {
+    pub(super) fn apply_scroll_target(
+        &mut self,
+        scrolls: &ScrollStates,
+        placed: PlaceKey,
+        metrics: &mut impl FontMetrics,
+    ) -> Option<TargetOutcome> {
         let target = scrolls.target()?;
         let sticks_at_end = matches!(target, ScrollTarget::Fragment { .. } | ScrollTarget::Element { .. });
-        let keeps_landed = matches!(target, ScrollTarget::Element { .. });
+        let keeps_landed = matches!(target, ScrollTarget::Element { .. } | ScrollTarget::ActiveMatch);
         let mut outcome = match target {
             ScrollTarget::Top => TargetOutcome {
                 moves: self.collect_root_start(),
@@ -106,8 +123,16 @@ impl LayoutSolver {
             // its glide as `LANDED_AXIS`, and a landed y keeps the stick to the bottom
             ScrollTarget::Element { id, align } => {
                 let starts = [*align == ScrollAlign::Start; 2];
-                let moves = (self.find_element_by_ids(*id, None))
-                    .map_or_else(Vec::new, |index| self.collect_element_moves(index, starts, scrolls));
+                let moves = (self.find_element_by_ids(*id, None)).map_or_else(Vec::new, |index| {
+                    self.collect_element_moves(index, None, starts, scrolls)
+                });
+                TargetOutcome { moves, left: None }
+            }
+            ScrollTarget::ActiveMatch => {
+                self.search_page(metrics);
+                let moves = (self.find_match_box(metrics)).map_or_else(Vec::new, |(index, rect)| {
+                    self.collect_element_moves(index, Some(rect), [false; 2], scrolls)
+                });
                 TargetOutcome { moves, left: None }
             }
         };
@@ -164,7 +189,7 @@ impl LayoutSolver {
 
     fn collect_into_view_moves(&self, index: usize, starts: [bool; 2]) -> Vec<TargetMove> {
         (self
-            .calculate_into_view_offsets(index, starts, |record| record.offset)
+            .calculate_into_view_offsets(index, None, starts, |record| record.offset)
             .into_iter())
         .map(|pair| TargetMove {
             id: pair.id,
@@ -174,30 +199,38 @@ impl LayoutSolver {
         .collect()
     }
 
-    fn collect_element_moves(&self, index: usize, starts: [bool; 2], scrolls: &ScrollStates) -> Vec<TargetMove> {
+    fn collect_element_moves(
+        &self,
+        index: usize,
+        centered: Option<NodeRect>,
+        starts: [bool; 2],
+        scrolls: &ScrollStates,
+    ) -> Vec<TargetMove> {
         let resting = |record: &ScrollContainer| {
             let pending = scrolls.calculate_pending_glide_px(record.id);
             let max = self.calculate_max_scroll(record);
             [HORIZONTAL, VERTICAL].map(|axis| (record.offset[axis].saturating_sub(pending[axis])).clamp(0, max[axis]))
         };
-        (self.calculate_into_view_offsets(index, starts, resting).into_iter())
-            .filter_map(|pair| {
-                let at = self.find_scroll_record_by_id(pair.id)?;
-                let rest = resting(&self.frame.scroll_containers[at]);
-                let offset = [HORIZONTAL, VERTICAL].map(|axis| {
-                    if pair.offset[axis] == rest[axis] {
-                        LANDED_AXIS
-                    } else {
-                        pair.offset[axis]
-                    }
-                });
-                (offset != [LANDED_AXIS; 2]).then_some(TargetMove {
-                    id: pair.id,
-                    offset,
-                    sticks: false,
-                })
+        (self
+            .calculate_into_view_offsets(index, centered, starts, resting)
+            .into_iter())
+        .filter_map(|pair| {
+            let at = self.find_scroll_record_by_id(pair.id)?;
+            let rest = resting(&self.frame.scroll_containers[at]);
+            let offset = [HORIZONTAL, VERTICAL].map(|axis| {
+                if pair.offset[axis] == rest[axis] {
+                    LANDED_AXIS
+                } else {
+                    pair.offset[axis]
+                }
+            });
+            (offset != [LANDED_AXIS; 2]).then_some(TargetMove {
+                id: pair.id,
+                offset,
+                sticks: false,
             })
-            .collect()
+        })
+        .collect()
     }
 
     // An axis whose container is absent, hidden or too short stays as the target, so a later frame with more content takes

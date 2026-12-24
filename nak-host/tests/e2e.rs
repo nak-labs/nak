@@ -1,9 +1,9 @@
 //! The end-to-end tests of the updater, of a copy beside the installed one, of the banners of a server that needs a
-//! newer nak, of app mode, of a bundle, of the right click and of the undo chords of the theme editor. Two debug builds
-//! of nak with the `e2e-test` feature, an install of the first with `--install`, windows of the installed copy and of
-//! the builds, a server on the loopback address with releases
-//! that `nak-pack` signs, and a debug build of nakd with the `e2e-test` feature. The bundle tests also build nak and
-//! nak-pack with the release profile, whose optimizer the slot of a bundle has to pass.
+//! newer nak, of app mode, of a bundle, of the right click, of find in page and of the undo chords of the theme editor.
+//! Two debug builds of nak with the `e2e-test` feature, an install of the first with `--install`, windows of the
+//! installed copy and of the builds, a server on the loopback address with releases that `nak-pack` signs, and a debug
+//! build of nakd with the `e2e-test` feature. The bundle tests also build nak and nak-pack with the release profile,
+//! whose optimizer the slot of a bundle has to pass.
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,
@@ -929,16 +929,74 @@ fn the_undo_and_redo_chords_step_the_typed_text_of_a_hex_field_and_then_the_colo
     expect(&mut window, REDO_WITH_SHIFT, [TYPED_BG, slate_card], 0, with_bg);
     expect(&mut window, REDO, [TYPED_BG, TYPED_CARD], 0, with_both);
 
-    // The window closes at the end of its stdin, as nak closes when its harness goes
-    drop(window.child.stdin.take());
-    let closed = Instant::now();
-    while window.child.try_wait().unwrap().is_none() {
-        assert!(
-            closed.elapsed() < WAIT_LIMIT,
-            "the window stayed open past the end of its stdin"
-        );
-        thread::sleep(POLL_WAIT);
-    }
+    close_by_stdin(&mut window);
+}
+
+// Catches a Greek word without its accents that finds none of its forms, a step whose match stays out of the middle of
+// the page, a search without results that moves the page or leaves its arrows enabled, a deleted letter that does not
+// bring the match back, and a close that does not select the match
+#[cfg(windows)]
+#[test]
+#[ignore = "builds nak with the e2e-test feature and sends the keys to its window, run by hand"]
+fn ctrl_f_finds_a_greek_word_steps_through_it_and_leaves_the_active_match_selected() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        VK_BACK, VK_CONTROL, VK_ESCAPE, VK_F, VK_F3, VK_RETURN, VK_SHIFT,
+    };
+
+    win_input::use_physical_pixels();
+    let root = Root::create("find-in-page");
+    let made = env::var_os("NAK_E2E_BUILDS").map(PathBuf::from);
+    let nak = find_nak(&root.path, made.as_deref(), V1);
+    let data = root.path.join("data");
+    let notes = root.path.join("notes");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&notes).unwrap();
+    fs::write(data.join("settings.cfg"), "first_run_answered=true\n").unwrap();
+    let filler = "Μια παράγραφος με λίγα λόγια για το ποτάμι.\n\n".repeat(80);
+    let text = format!("{filler}# ΑΝΑΖΗΤΗΣΗ\n\n{filler}Η **ανα**ζήτηση εδώ.\n\n{filler}Τέλος, Αναζήτηση.\n\n{filler}");
+    fs::write(notes.join("index.md"), text).unwrap();
+    let mut command = Command::new(&nak);
+    command
+        .arg(&notes)
+        .env("NAK_DATA_DIR", &data)
+        .env("NAK_E2E_RELEASES_PORT", find_closed_port().to_string());
+    let mut window = open_window(&root, "find_in_page", command);
+    let line = window.wait_for_line("title=ΑΝΑΖΗΤΗΣΗ");
+    let [_, top, _, bottom] = parse_view_rect(&line);
+    let third = (bottom - top) / 3;
+    focus_window(window.child.id());
+
+    let expect = |window: &mut Window, counter: &str| {
+        window.wait_for_state(|line| {
+            let sides: Vec<i32> = (find_field(line, "match").split(','))
+                .map(|side| side.parse().unwrap())
+                .collect();
+            let is_in_middle = (top + third..bottom - third).contains(&((sides[1] + sides[3]) / 2));
+            let is_at_rest = find_field(line, "glides") == "0";
+            find_field(line, "find") == counter
+                && is_at_rest
+                && (counter == "No results" || (is_in_middle && sides[2] > sides[0]))
+        })
+    };
+    win_input::send_keys(&[VK_CONTROL, VK_F]);
+    win_input::send_text("αναζητηση");
+    expect(&mut window, "1/3");
+    win_input::send_keys(&[VK_RETURN]);
+    expect(&mut window, "2/3");
+    win_input::send_keys(&[VK_F3]);
+    let found = expect(&mut window, "3/3");
+    win_input::send_text("ξ");
+    let missing = expect(&mut window, "No results");
+    assert_eq!(find_field(&missing, "find_steps"), "0");
+    assert_eq!(find_field(&missing, "scroll"), find_field(&found, "scroll"));
+    win_input::send_keys(&[VK_BACK]);
+    let back = expect(&mut window, "3/3");
+    assert_eq!(find_field(&back, "find_steps"), "1");
+    win_input::send_keys(&[VK_SHIFT, VK_F3]);
+    expect(&mut window, "2/3");
+    win_input::send_keys(&[VK_ESCAPE]);
+    window.wait_for_state(|line| find_field(line, "find").is_empty() && find_field(line, "selected") == "αναζήτηση");
+    close_by_stdin(&mut window);
 }
 
 // Catches a game of Mines whose reveal, flag or win does not end in the window, and a name the best times do not show
@@ -2082,6 +2140,20 @@ fn focus_second_window(_place: &Place, _root: &Root, first: &Window, second: &mu
     focus_window(first.child.id());
     focus_window(second.child.id());
     second.wait_for_update("card=installed 0.98.2|dot=0");
+}
+
+// The window closes at the end of its stdin, as nak closes when its harness goes
+#[cfg(windows)]
+fn close_by_stdin(window: &mut Window) {
+    drop(window.child.stdin.take());
+    let closed = Instant::now();
+    while window.child.try_wait().unwrap().is_none() {
+        assert!(
+            closed.elapsed() < WAIT_LIMIT,
+            "the window stayed open past the end of its stdin"
+        );
+        thread::sleep(POLL_WAIT);
+    }
 }
 
 #[cfg(windows)]

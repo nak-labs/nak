@@ -1,5 +1,5 @@
 use super::scroll_target::is_target_moved;
-use super::{FocusedField, HOST_HIDDEN, LayoutSolver, PlaceKey, ScrollContainer, clamp_to_i32};
+use super::{FocusedField, FontMetrics, HOST_HIDDEN, LayoutSolver, PlaceKey, ScrollContainer, clamp_to_i32};
 use crate::scroll::{ScrollStates, TargetOutcome, VERTICAL};
 use nak_abi::element::{DISABLED_ID, LAYOUT_SCROLL_Y, PLACEMENT_MASK, UiElement};
 
@@ -29,11 +29,12 @@ impl LayoutSolver {
         has_measured: bool,
         placed: PlaceKey,
         focused_field: Option<FocusedField>,
+        metrics: &mut impl FontMetrics,
     ) -> Option<TargetOutcome> {
         if has_measured && self.correct_scroll_offsets(scrolls) {
             self.place_again(placed);
         }
-        let outcome = self.apply_scroll_target(scrolls, placed);
+        let outcome = self.apply_scroll_target(scrolls, placed, metrics);
         let moves = outcome.as_ref().map_or(&[][..], |outcome| &outcome.moves[..]);
         let field_index = focused_field.and_then(|focus| self.find_field_index(focus.id));
         for at in 0..self.frame.scroll_containers.len() {
@@ -277,7 +278,12 @@ pub(super) fn find_subtree_end(elements: &[UiElement], index: usize) -> usize {
         .unwrap_or(elements.len())
 }
 
-fn skip_visible_subtree(elements: &[UiElement], visible: &[u32], mut position: usize, index: usize) -> usize {
+pub(super) fn skip_visible_subtree(
+    elements: &[UiElement],
+    visible: &[u32],
+    mut position: usize,
+    index: usize,
+) -> usize {
     while visible
         .get(position)
         .is_some_and(|&next| elements[next as usize].parent_index as usize >= index)

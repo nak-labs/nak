@@ -54,6 +54,7 @@ This builds `nak` and opens `about:home`. Active development happens on `main`, 
 - **Hardware MMU sandbox & fuel budget:** Each app runs inside an isolated 4 GB guard-paged memory sandbox on a single-pass `x86_64` JIT (with a pure-Rust interpreter fallback) and strict instruction limits per frame. A crashing or infinite-looping app stops cleanly with an error banner in its pane.
 - **Host-side layout, no idle work:** Apps run only when state changes (load, input, timers, network completions). Window resizes and scrolling run the native host layout solver directly, without running any guest code unless the app opts in, and an idle window does not draw any frames.
 - **Single-draw-call GPU renderer:** Text is rasterized on demand, and the entire window (tabs, split panes, F12 DevTools, and every open app) renders in 1 `vkCmdDraw` using 64-bit GPU pointers and dynamic rendering.
+- **Find in page:** Press `Ctrl+F` in any page or app to search text (ignoring accents and capitals, with `Match case` on the bar), matching across bold runs and links and keeping the active match selected after `Esc`.
 
 ![NAK architecture from nakd server through the client sandbox, layout solver, and single-draw-call Vulkan renderer](https://raw.githubusercontent.com/nak-labs/nak/main/docs/assets/architecture-overview.png)
 

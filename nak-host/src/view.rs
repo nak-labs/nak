@@ -8,6 +8,7 @@ use std::fs;
 use std::io;
 use std::iter;
 use std::mem;
+use std::ops::Range;
 use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf, is_separator};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,8 +25,8 @@ use crate::gpu_primitive::GpuPrimitive;
 use crate::input_region::{Completion, HostEnvironment, InputQueue, calculate_max_inserted, write_input_region};
 use crate::layout::{
     AppColors, CapturedFrame, CaretTarget, ClipRect, FocusedField, HeaderOutput, LayoutError, LayoutSolveResult,
-    LayoutSolver, ScrollContainer, SqeList, TargetSolve, TextSelection, TooltipTrigger, capture_header_output,
-    capture_panic_lines,
+    LayoutSolver, ScrollContainer, SqeList, TargetSolve, TextMatch, TextSelection, TooltipTrigger,
+    capture_header_output, capture_panic_lines,
 };
 use crate::link::{escape_target, resolve_route};
 use crate::local_files::{
@@ -419,6 +420,8 @@ pub struct View {
     /// The text typed into the bar of this View while its bar does not have the focus, which the bar shows until the View
     /// starts a load or moves to another address.
     pub address_draft : Option<TextEdit>,
+    /// Whether the find bar lies at the left, since at the right it covers the active match.
+    pub is_find_left  : bool,
 
     source                  : ViewSource,
     serial                  : u64,
@@ -1059,9 +1062,9 @@ impl View {
         }
     }
 
-    /// The id of the guest in the exceptions of the theme for apps. It outlives a new version, address or place on disk,
-    /// and every local Markdown file has the one of the viewer.
-    pub fn calculate_app_color_id(&self) -> Option<String> {
+    /// The id of the guest for theme exceptions and keeping the find bar across pages of the same app. It outlives a
+    /// new version, address or place on disk, and every local Markdown file has the one of the viewer.
+    pub fn calculate_app_hash(&self) -> Option<String> {
         let ViewSource::Guest(guest) = &self.source else {
             return None;
         };
@@ -1084,7 +1087,7 @@ impl View {
         let shows_live = live.theme.is_some()
             && self.is_running()
             && self.drawn_app_theme == live.theme
-            && self.calculate_app_color_id().as_ref() == Some(&live.id);
+            && self.calculate_app_hash().as_ref() == Some(&live.id);
         shows_live.then_some(self.solver.output_flags() & FRAME_OUTPUT_USER_PALETTE != 0)
     }
 
@@ -1333,17 +1336,63 @@ impl View {
     /// keyboard focus, and scrolls every scroll container around the element until the element is in sight. The caller hands
     /// over a text input already focused.
     pub fn show_keyboard_focus(&mut self, id: u64) {
-        let link_focus = mem::take(&mut self.input.link_focus);
-        if self.input.field_edit.as_ref().is_none_or(|field| field.id != id) {
-            self.input.keyboard_focus = id;
-        }
-        self.input.focus_ring_id = id;
-        self.focus_ring_index = self.solver.find_focusable_index(id);
-        self.keep_focus_anchor(self.focus_ring_index, link_focus);
-        if let Some(index) = self.focus_ring_index {
-            self.input.key_scroll_id = self.collect_scroll_ids(index).first().copied();
-        }
+        self.ring_keyboard_focus(id);
         self.scroll_focus_into_view();
+    }
+
+    /// Opens the find bar with `query`, which takes its first match from the selection of the page or else from the text on
+    /// screen. The page does not scroll and its selection goes.
+    pub fn open_find(&mut self, query: String, matches_case: bool) {
+        let start = (self.find_shown_selection()).map(|selection| selection.anchor.min(selection.focus));
+        self.input.selection = None;
+        self.solver.open_find(query, matches_case, start);
+        self.is_find_left = false;
+        self.solve_cache.forget();
+    }
+
+    pub fn set_find_query(&mut self, query: &str, matches_case: bool) {
+        self.solver.set_find_query(query, matches_case);
+        self.input.scrolls.arm_target(ScrollTarget::ActiveMatch, true);
+    }
+
+    pub fn step_find(&mut self, steps: isize) {
+        self.solver.step_find(steps);
+        self.input.scrolls.arm_target(ScrollTarget::ActiveMatch, true);
+    }
+
+    /// Closes the find bar and returns its active match for `select_match`. A selection or a focus the person gave the page
+    /// since the bar opened stays, and no match comes back.
+    pub fn close_find(&mut self) -> Option<TextMatch> {
+        let found = self.solver.active_match();
+        self.solver.close_find();
+        self.solve_cache.forget();
+        found.filter(|_| self.find_shown_selection().is_none() && self.focused_id() == 0)
+    }
+
+    /// Selects a match. A match in a link or a button gives it the focus too, and a match in a text field returns the id of
+    /// the field and its bytes there, for the caller to focus.
+    pub fn select_match(&mut self, TextMatch { start, end }: TextMatch) -> Option<(u64, Range<usize>)> {
+        let id = self.solver.find_focusable_around(start.element_index);
+        if self.solver.find_text_input(id).is_some() {
+            return Some((id, start.byte_offset..end.byte_offset));
+        }
+        if id != 0 && self.is_running() {
+            self.ring_keyboard_focus(id);
+            self.mark_link_focus();
+        }
+        self.input.selection = Some(TextSelection {
+            anchor: start,
+            focus: end,
+            element_count: self.solver.count_solved_nodes(),
+        });
+        None
+    }
+
+    pub fn select_field_text(&mut self, bytes: Range<usize>) {
+        if let Some(field) = &mut self.input.field_edit {
+            field.edit.place_caret(bytes.start, false);
+            field.edit.place_caret(bytes.end, true);
+        }
     }
 
     /// Gives the focus to `id`, an element other than a text input, without a focus ring, as a `request_focus` of the guest
@@ -2864,6 +2913,13 @@ impl View {
         let scale_permille = self.scale_permille();
         let left = self.collect_saved_scroll();
         let old = mem::replace(self, view);
+        let is_same_app = match (&old.source, &self.source) {
+            (ViewSource::Catalog(old), ViewSource::Catalog(new)) => old.to_address() == new.to_address(),
+            _ => (old.calculate_app_hash()).is_some_and(|app| self.calculate_app_hash() == Some(app)),
+        };
+        if let Some(find) = old.solver.page_find().filter(|_| is_same_app) {
+            self.solver.open_find(find.query.clone(), find.matches_case, None);
+        }
         self.zoom_pct = old.zoom_pct;
         self.app_lock = old.app_lock;
         if let Some(lock) = &mut self.app_lock {
@@ -3297,6 +3353,7 @@ impl View {
             input: InputState::default(),
             bar_reveal: BarReveal::None,
             address_draft: None,
+            is_find_left: false,
             source,
             serial: NEXT_VIEW_SERIAL.fetch_add(1, Ordering::Relaxed),
             frame_serial: 0,
@@ -3810,6 +3867,9 @@ impl View {
     }
 
     fn apply_navigation_scroll(&mut self, pending: PendingScroll) {
+        if pending.resets {
+            self.solver.restart_find();
+        }
         let records = self.solver.scroll_containers();
         if pending.resets {
             self.input.scrolls.clear_offsets(records);
@@ -3851,9 +3911,7 @@ impl View {
     }
 
     fn resolve_app_theme(&mut self, environment: &HostEnvironment, settings: &SettingsState) -> HostEnvironment {
-        self.input.queue.app_theme = self
-            .calculate_app_color_id()
-            .and_then(|app| settings.find_app_theme(&app));
+        self.input.queue.app_theme = self.calculate_app_hash().and_then(|app| settings.find_app_theme(&app));
         self.input.env_flags =
             environment.env_flags | self.input.queue.app_theme.unwrap_or(settings.theme()).env_flags();
         HostEnvironment {
@@ -4382,6 +4440,24 @@ impl View {
         self.input.focus_anchor_id = anchor;
     }
 
+    // The selection of the page, `None` while it selects no text, as one from a frame of another length
+    fn find_shown_selection(&self) -> Option<TextSelection> {
+        (self.input.selection).filter(|&selection| self.solver.collect_selected_text(selection).is_some())
+    }
+
+    fn ring_keyboard_focus(&mut self, id: u64) {
+        let link_focus = mem::take(&mut self.input.link_focus);
+        if self.input.field_edit.as_ref().is_none_or(|field| field.id != id) {
+            self.input.keyboard_focus = id;
+        }
+        self.input.focus_ring_id = id;
+        self.focus_ring_index = self.solver.find_focusable_index(id);
+        self.keep_focus_anchor(self.focus_ring_index, link_focus);
+        if let Some(index) = self.focus_ring_index {
+            self.input.key_scroll_id = self.collect_scroll_ids(index).first().copied();
+        }
+    }
+
     // A container it moves drops its glide, so the glide does not carry the element out of sight again. The walk reads the
     // offsets on screen, so a scroll made since the last solve counts
     fn scroll_focus_into_view(&mut self) {
@@ -4393,7 +4469,7 @@ impl View {
         };
         let scrolls = &self.input.scrolls;
         let read_offset = |record: &ScrollContainer| scrolls.find_offset(record.id);
-        let pairs = self.solver.calculate_into_view_offsets(index, [false; 2], read_offset);
+        let pairs = (self.solver).calculate_into_view_offsets(index, None, [false; 2], read_offset);
         for pair in pairs {
             for axis in [HORIZONTAL, VERTICAL] {
                 if pair.offset[axis] != self.input.scrolls.find_offset(pair.id)[axis] {

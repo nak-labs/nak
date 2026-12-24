@@ -31,7 +31,7 @@ use crate::glyphs::HostFonts;
 use crate::gpu_primitive::GpuPrimitive;
 use crate::input_region::HostEnvironment;
 use crate::layout::{
-    ClipRect, FocusedField, FontMetrics, GroupStep, LayoutSolveResult, LayoutSolver, MAX_PERMILLE, OpenLayer,
+    ClipRect, FocusedField, FontMetrics, GroupStep, LayoutSolveResult, LayoutSolver, MAX_PERMILLE, OpenLayer, PageFind,
     PressDismissals, SizeMetrics, TargetError, TextPos, TextSelection, TooltipTrigger, measure_text_width,
 };
 use crate::link::address_preview::AddressParts;
@@ -52,7 +52,7 @@ use crate::scale::{
     calculate_zoom_step, compose_scale, resolve_scale_permille, to_device_font_size, to_device_px, to_logical_size,
     to_logical_subpx,
 };
-use crate::scroll::{HORIZONTAL, ScrollStates, Scrollbar, VERTICAL, WheelStep};
+use crate::scroll::{HORIZONTAL, SCROLLBAR_BAND_PX, ScrollStates, Scrollbar, VERTICAL, WheelStep};
 use crate::settings::{AppTheme, CloseLastView, SearchDraft, SettingsAction, SettingsState, StepSource};
 use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection};
 use crate::theme::USER_PALETTE_CALL;
@@ -95,15 +95,16 @@ use ui::{
     ADDRESS_ID_NAME, BANNER_UPDATES_ID_NAME, BAR_BACK_ID_NAME, BAR_FORWARD_ID_NAME, BAR_RELOAD_ID_NAME, BarTip,
     BarTips, CONTEXT_MENU_PANEL, COPY_KEY, CORNER_BOX_FONT_PX, CORNER_BOX_PADDING_X, CORNER_BOX_PADDING_Y, CutTip,
     DEVTOOLS, DISMISS_LOAD_ID_NAME, DISMISS_OPEN_ERROR, DIVIDER_CROSS, DIVIDER_X, DIVIDER_X2, DIVIDER_Y, DIVIDERS,
-    ITEM_APP_COLORS, ITEM_BACK, ITEM_CLOSE_LEFT, ITEM_CLOSE_OTHERS, ITEM_CLOSE_RIGHT, ITEM_CLOSE_TAB, ITEM_COPY,
-    ITEM_COPY_LINK, ITEM_CUT, ITEM_FORWARD, ITEM_NEW_TAB, ITEM_OPEN_LINK_TAB, ITEM_OPEN_LINK_VIEW, ITEM_ORIGIN_KEY,
-    ITEM_PASTE, ITEM_PASTE_AND_GO, ITEM_REDO, ITEM_RELOAD, ITEM_RELOAD_TAB, ITEM_SELECT_ALL, ITEM_UNDO, KEY_ID_NAME,
-    KEY_PANEL, MENU, MENU_DEVTOOLS, MENU_LINE, MenuEntry, NEW_TAB, NEW_TAB_BESIDE, NEW_VIEW, OPEN_LICENSES,
-    OPEN_SEARCH_SETTINGS, OPEN_SETTINGS, OPEN_SHORTCUTS, OPEN_UPDATES, RELOAD_VIEW_ID_NAME, RESUME_ID_NAME,
-    RETRY_LOAD_ID_NAME, SEARCH_ID_NAME, SPINNER_DOTS, SPLIT, TAB_CLOSE_ID_NAME, TAB_ID_NAME, VIEW_CLOSE_ID_NAME,
-    ZOOM_RESET_ID_NAME, write_active_border, write_address_preview, write_autoscroll_ring, write_capture_pill,
-    write_cells, write_context_menu, write_cut_tooltip, write_dividers, write_loading_pill, write_viewport_size,
-    write_window_bar,
+    FIND_BAR_ID_NAMES, FIND_BAR_WIDTH, FIND_CASE_ID_NAME, FIND_CLOSE_ID_NAME, FIND_ID_NAME, FIND_NEXT_ID_NAME,
+    FIND_PREVIOUS_ID_NAME, ITEM_APP_COLORS, ITEM_BACK, ITEM_CLOSE_LEFT, ITEM_CLOSE_OTHERS, ITEM_CLOSE_RIGHT,
+    ITEM_CLOSE_TAB, ITEM_COPY, ITEM_COPY_LINK, ITEM_CUT, ITEM_FIND, ITEM_FORWARD, ITEM_NEW_TAB, ITEM_OPEN_LINK_TAB,
+    ITEM_OPEN_LINK_VIEW, ITEM_ORIGIN_KEY, ITEM_PASTE, ITEM_PASTE_AND_GO, ITEM_REDO, ITEM_RELOAD, ITEM_RELOAD_TAB,
+    ITEM_SELECT_ALL, ITEM_UNDO, KEY_ID_NAME, KEY_PANEL, MENU, MENU_DEVTOOLS, MENU_LINE, MenuEntry, NEW_TAB,
+    NEW_TAB_BESIDE, NEW_VIEW, OPEN_LICENSES, OPEN_SEARCH_SETTINGS, OPEN_SETTINGS, OPEN_SHORTCUTS, OPEN_UPDATES,
+    RELOAD_VIEW_ID_NAME, RESUME_ID_NAME, RETRY_LOAD_ID_NAME, SEARCH_ID_NAME, SPINNER_DOTS, SPLIT, TAB_CLOSE_ID_NAME,
+    TAB_ID_NAME, VIEW_CLOSE_ID_NAME, ZOOM_RESET_ID_NAME, write_active_border, write_address_preview,
+    write_autoscroll_ring, write_capture_pill, write_cells, write_context_menu, write_cut_tooltip, write_dividers,
+    write_loading_pill, write_viewport_size, write_window_bar,
 };
 use workers::RenderWorkers;
 
@@ -139,6 +140,7 @@ const AUTOSCROLL_EXPONENT: f64 = 2.2;
 const AUTOSCROLL_SPEED_FACTOR: f64 = 0.02;
 const SCROLL_FONT_PX: u16 = 14;
 const VIEWPORT_SIZE_DIGITS: usize = 4;
+const MAX_QUERY_BYTES: usize = 4096;
 /// A line of the wheel in logical pixels, the 100/3 of Chromium and WebKit on Windows, so the 3 lines of Windows move 100 px.
 const WHEEL_LINE_PX: f64 = 100.0 / 3.0;
 const ZOOM_WHEEL_STEP_PX: u16 = 50;
@@ -165,6 +167,7 @@ const SELECT_VIEW_ID_NAME: &str = "select_view";
 const PREVIOUS_SPLIT: u64 = id("previous_split");
 const OPEN_IN_NEW_TAB: u64 = id("open_in_new_tab");
 const OPEN_IN_NEW_VIEW: u64 = id("open_in_new_view");
+const OPEN_FIND: u64 = id("open_find");
 const ZOOM_IN: u64 = id("zoom_in");
 const ZOOM_OUT: u64 = id("zoom_out");
 const EXIT_FRAME: ShellFrame = ShellFrame {
@@ -266,6 +269,8 @@ pub struct Shell {
     fractional_wheel_at    : Option<Instant>,
     wheel_latch            : Option<WheelLatch>,
     zoom_wheel_remainder   : f64,
+    last_query             : String,
+    matches_case           : bool,
 
     shell_solver           : LayoutSolver,
     shell_hot_id           : u64,
@@ -360,6 +365,8 @@ impl Shell {
             fractional_wheel_at: None,
             wheel_latch: None,
             zoom_wheel_remainder: 0.0,
+            last_query: String::new(),
+            matches_case: false,
             shell_solver: LayoutSolver::new(),
             shell_hot_id: 0,
             solved_hot_cursor: CURSOR_AUTO,
@@ -1051,6 +1058,7 @@ impl Shell {
         self.fonts.glyphs.lift_bake_budget();
         self.fonts.restart_query_clock();
         let shell_started = Instant::now();
+        self.place_find_bars(&rects);
         self.build_shell_ui(window_w);
         let shell_solved = self.solve_shell(window_w, window_h, &mut slot.primitives[view_primitives..]);
         self.shell_hot_id = shell_solved.hot_id;
@@ -1182,8 +1190,23 @@ impl Shell {
             }
         }
         let focus = (self.active_view().input.field_edit.as_ref()).map_or(0, |field| field.id);
+        let index = self.tab().active_view;
+        let find_part =
+            |name| (0..shell.elements().len()).find(|&at| shell.elements()[at].id == item_id(name, index as u32));
+        let counter = find_part(ui::FIND_COUNT_ID_NAME).map_or("", |at| shell.element_text(at));
+        let steps = u8::from(find_part(FIND_NEXT_ID_NAME).is_some());
+        let shown = solver.page_find().and_then(PageFind::shown_rect).unwrap_or_default();
+        let [x, y, end_x, end_y] = [shown.min_x, shown.min_y, shown.max_x, shown.max_y];
+        let scroll = (solver.find_root_scroll()).map_or(0, |record| record.offset[VERTICAL]);
+        let selected = self
+            .collect_page_selection(index)
+            .filter(|text| !text.contains(['|', '\n']));
+        let selected = selected.unwrap_or_default();
+        let glides = u8::from(self.active_view().has_glide());
         crate::e2e::write_menu_line(format!(
-            "menus={menus}|targets={targets}|fields={fields}|items={items}|values={values}|focus={focus:x}\n"
+            "menus={menus}|targets={targets}|fields={fields}|items={items}|values={values}|focus={focus:x}\
+             |find={counter}|find_steps={steps}|match={x},{y},{end_x},{end_y}|scroll={scroll}|glides={glides}\
+             |selected={selected}\n"
         ));
     }
 
@@ -1297,7 +1320,7 @@ impl Shell {
             }
             Mode::Dragging(Drag::Guest { .. }) => return true,
             Mode::Dragging(Drag::Value { view_index, id }) => return self.move_value(view_index, id),
-            Mode::EditingAddress { is_dragging: true, .. } => return self.place_address_caret(None),
+            Mode::EditingBar { is_dragging: true, .. } => return self.place_bar_caret(None),
             _ => {}
         }
         let reveal_changed = self.update_bar_reveal();
@@ -1408,9 +1431,11 @@ impl Shell {
                     self.open_tab_menu(tab);
                     return true;
                 }
-                if let Some(index) = self.find_view_index(ADDRESS_ID_NAME, shell_hot_id) {
-                    self.open_address_menu(index);
-                    return true;
+                for field in [BarField::Address, BarField::Find] {
+                    if let Some(index) = self.find_view_index(field.id_name(), shell_hot_id) {
+                        self.open_bar_menu(index, field);
+                        return true;
+                    }
                 }
                 if let Some(index) = self.find_stopped_view_under_pointer(shell_hot_id) {
                     self.activate_view(index);
@@ -1539,7 +1564,7 @@ impl Shell {
     pub fn apply_ime(&mut self, ime: &Ime) -> bool {
         let writes_text = matches!(ime, Ime::Commit(_)) || matches!(ime, Ime::Preedit(text, _) if !text.is_empty());
         let index = self.tab().active_view;
-        let released = writes_text && self.address_edit().is_none() && self.release_view_hold(index);
+        let released = writes_text && self.bar_edit().is_none() && self.release_view_hold(index);
         if released {
             self.solve_view_hit_test(index);
         }
@@ -1551,7 +1576,7 @@ impl Shell {
     pub fn find_ime_focus(&self) -> Option<ImeFocus> {
         let tab = self.tab();
         let field_id = match &self.mode {
-            Mode::EditingAddress { .. } => item_id(ADDRESS_ID_NAME, tab.active_view as u32),
+            Mode::EditingBar { field, .. } => item_id(field.id_name(), tab.active_view as u32),
             Mode::Captured(_) => return None,
             Mode::Idle | Mode::Dragging(_) => {
                 let field = tab.active_view().input.field_edit.as_ref()?;
@@ -1570,7 +1595,7 @@ impl Shell {
 
     pub fn find_ime_caret(&self) -> Option<ClipRect> {
         match &self.mode {
-            Mode::EditingAddress { .. } => self.shell_solver.caret_rect(),
+            Mode::EditingBar { .. } => self.shell_solver.caret_rect(),
             _ => self.active_view().solver().caret_rect(),
         }
     }
@@ -1724,7 +1749,7 @@ impl Shell {
             return;
         }
         if is_first_file {
-            self.close_address_edit();
+            self.close_bar_edit();
             self.focus_field(self.tab().active_view, 0);
         }
         let tab = self.tab_mut();
@@ -1803,7 +1828,7 @@ impl Shell {
     // Returns whether a held frame was released
     fn ready_view_for_key(&mut self, index: usize, logical_key: &Key) -> bool {
         let closes_popover = *logical_key == Key::Named(NamedKey::Escape) && self.open_popover.is_some();
-        if is_modifier_key(logical_key) || self.address_edit().is_some() || closes_popover {
+        if is_modifier_key(logical_key) || self.bar_edit().is_some() || closes_popover {
             return false;
         }
         let released = self.release_view_hold(index);
@@ -1852,12 +1877,16 @@ impl Shell {
         if is_enter
             && !event.repeat
             && !self.modifiers.alt_key()
-            && self.address_edit().is_none()
+            && self.bar_edit().is_none()
             && self.press_focused_link(window_w, window_h)
         {
             return true;
         }
-        let changes_shell = if event.repeat {
+        let steps_find = |id| {
+            let control = self.resolve_find_control(id);
+            matches!(control, Some((FIND_NEXT_ID_NAME | FIND_PREVIOUS_ID_NAME, _)))
+        };
+        let changes_shell = if event.repeat && !shortcut_id.is_some_and(steps_find) {
             false
         } else if let Some(id) = shortcut_id {
             self.apply_shell_action(id, window_w, window_h)
@@ -1875,10 +1904,10 @@ impl Shell {
             self.input.pending_shell_change = true;
             return true;
         }
-        if shortcut_id.is_some() || (self.address_edit().is_none() && self.active_view().is_stopped()) {
+        if shortcut_id.is_some() || (self.bar_edit().is_none() && self.active_view().is_stopped()) {
             return false;
         }
-        if !is_shortcut && self.address_edit().is_none() {
+        if !is_shortcut && self.bar_edit().is_none() {
             let has_keyboard_focus = self.active_view().input.keyboard_focus != 0;
             match &event.logical_key {
                 Key::Named(NamedKey::Tab) => {
@@ -1925,7 +1954,15 @@ impl Shell {
         if is_redo.is_some_and(|is_redo| self.step_history(is_redo)) {
             return true;
         }
-        let holds_keys = self.address_edit().is_some() || self.active_view().input.field_edit.is_some();
+        let scrolls_page = matches!(
+            event.logical_key,
+            Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown | NamedKey::PageUp | NamedKey::PageDown)
+        );
+        if scrolls_page && self.focused_bar() == Some(BarField::Find) {
+            self.view_mut(self.tab().active_view).clear_scroll_target();
+            return self.apply_scroll_key(&event.logical_key, Instant::now());
+        }
+        let holds_keys = self.bar_edit().is_some() || self.active_view().input.field_edit.is_some();
         if holds_keys {
             return self.edit_focused_text(|edit| Self::apply_text_key(edit, event, is_shortcut, extends_selection));
         }
@@ -2115,17 +2152,34 @@ impl Shell {
     }
 
     fn address_edit(&self) -> Option<&TextEdit> {
+        self.bar_edit()
+            .filter(|_| self.focused_bar() == Some(BarField::Address))
+    }
+
+    fn bar_edit(&self) -> Option<&TextEdit> {
         match &self.mode {
-            Mode::EditingAddress { edit, .. } => Some(edit),
+            Mode::EditingBar { edit, .. } => Some(edit),
             _ => None,
         }
     }
 
-    fn address_edit_mut(&mut self) -> Option<&mut TextEdit> {
+    fn bar_edit_mut(&mut self) -> Option<&mut TextEdit> {
         match &mut self.mode {
-            Mode::EditingAddress { edit, .. } => Some(edit),
+            Mode::EditingBar { edit, .. } => Some(edit),
             _ => None,
         }
+    }
+
+    fn focused_bar(&self) -> Option<BarField> {
+        match self.mode {
+            Mode::EditingBar { field, .. } => Some(field),
+            _ => None,
+        }
+    }
+
+    fn focused_bar_id(&self) -> Option<u64> {
+        self.focused_bar()
+            .map(|field| item_id(field.id_name(), self.tab().active_view as u32))
     }
 
     fn capture(&self) -> Option<&Capture> {
@@ -3074,6 +3128,7 @@ impl Shell {
             NEW_TAB => self.open_home_tab(self.tabs.len(), window_w, window_h),
             NEW_TAB_BESIDE => self.open_home_tab(self.active + 1, window_w, window_h),
             NEW_VIEW => self.open_new_view(window_w, window_h),
+            OPEN_FIND => self.open_find(self.tab().active_view),
             SPLIT => self.cycle_split(false),
             PREVIOUS_SPLIT => self.cycle_split(true),
             OPEN_IN_NEW_TAB => self.open_view_copy(false, window_w, window_h),
@@ -3110,6 +3165,9 @@ impl Shell {
                 } else if let Some(index) = self.find_view_index(ADDRESS_ID_NAME, id) {
                     self.activate_view(index);
                     self.focus_address();
+                } else if let Some((name, index)) = self.resolve_find_control(id) {
+                    self.activate_view(index);
+                    self.apply_find_control(name, index);
                 } else if let Some(index) = self.find_view_index(BAR_BACK_ID_NAME, id) {
                     self.activate_view(index);
                     self.navigate(index, Navigation::Back, window_w, window_h);
@@ -3189,7 +3247,8 @@ impl Shell {
     // caret or a selection placed before that frame solves the pane first
     fn solve_view_hit_test(&mut self, index: usize) {
         let view = self.view(index);
-        if view.solver().count_solved_nodes() < view.element_count() {
+        let awaits_find = view.solver().page_find().is_some_and(PageFind::awaits_solve);
+        if view.solver().count_solved_nodes() < view.element_count() || awaits_find {
             let view_rect = self.calculate_view_rects()[index];
             let has_pointer = self.pointer_view == Some(index);
             self.solve_view(index, view_rect, has_pointer, &mut []);
@@ -3207,8 +3266,8 @@ impl Shell {
     }
 
     fn solve_shell(&mut self, window_w: u32, window_h: u32, out_primitives: &mut [GpuPrimitive]) -> LayoutSolveResult {
-        let focused_address = self.build_focused_address();
-        if let Mode::EditingAddress { edit, .. } = &self.mode {
+        let focused_bar = self.build_focused_bar();
+        if let Mode::EditingBar { edit, .. } = &self.mode {
             self.shell_solver.set_preedit(edit.preedit());
         }
         // The shell names a tooltip of a bar by the id of its button, and the solver by the element of this frame
@@ -3226,12 +3285,12 @@ impl Shell {
             self.input.pointer_y.into(),
             self.input.pressed_shell_id,
             self.shell_selection,
-            focused_address,
+            focused_bar,
             &mut self.fonts,
             out_primitives,
         );
         let scroll = self.shell_solver.field_scroll();
-        if let Some(edit) = self.address_edit_mut() {
+        if let Some(edit) = self.bar_edit_mut() {
             edit.set_scroll(scroll);
         }
         solved
@@ -3254,10 +3313,9 @@ impl Shell {
             .then(|| self.find_viewport_size(&view_rects))
             .flatten();
         let address_preview = self.shown_address_preview.as_ref();
-        let revealed_view = self.revealed_view;
+        let shown_bars = array::from_fn(|index| index < self.tab().views.len() && self.is_address_bar_shown(index));
         let has_settings_warning = self.settings.banner().is_some();
         let has_update_dot = self.settings.update.has_dot();
-        let always_shows_address_bar = self.shows_address_bars();
         let shows_tab_dots = self.settings.values.shows_tab_dots;
         let has_search_engine = self.settings.values.search_url.is_some();
         let default_zoom_pct = self.settings.values.default_zoom_pct;
@@ -3269,12 +3327,12 @@ impl Shell {
         let highlighted_id = match self.mode {
             Mode::Dragging(Drag::Divider(divider)) => divider,
             Mode::Dragging(Drag::DevTools(drag)) => drag.edge,
-            Mode::Dragging(_) | Mode::EditingAddress { is_dragging: true, .. } => 0,
+            Mode::Dragging(_) | Mode::EditingBar { is_dragging: true, .. } => 0,
             _ => self.shell_hot_id,
         };
         let devtools_size = self.devtools.calculate_shown_size(body_rect, scale_permille);
         let edited = match &self.mode {
-            Mode::EditingAddress { edit, .. } => Some(edit.text()),
+            Mode::EditingBar { field, edit, .. } => Some((*field, edit.text())),
             _ => None,
         };
         let has_capture = self.has_capture();
@@ -3291,7 +3349,7 @@ impl Shell {
         let (tab_menu, context_menu) = match popover {
             Some(ShellPopover::Context(menu)) => match menu.place {
                 MenuPlace::Tab(serial) => (Some((serial, menu.items.as_slice())), None),
-                MenuPlace::Page { .. } | MenuPlace::Address => (None, Some(menu.items.as_slice())),
+                MenuPlace::Page { .. } | MenuPlace::BarField => (None, Some(menu.items.as_slice())),
             },
             _ => (None, None),
         };
@@ -3335,8 +3393,7 @@ impl Shell {
                 tab,
                 &pane_rects,
                 edited,
-                revealed_view,
-                always_shows_address_bar,
+                shown_bars,
                 has_search_engine,
                 is_app_mode,
                 &spinner_steps,
@@ -3477,7 +3534,7 @@ impl Shell {
         pointer_view: Option<usize>,
     ) -> Option<AddressPreview> {
         // A drag returns from apply_pointer_move before the hover check, so a preview would freeze or flash during it
-        let is_dragging = self.is_dragging() || matches!(self.mode, Mode::EditingAddress { is_dragging: true, .. });
+        let is_dragging = self.is_dragging() || matches!(self.mode, Mode::EditingBar { is_dragging: true, .. });
         if self.has_capture() || is_dragging {
             return None;
         }
@@ -3545,6 +3602,11 @@ impl Shell {
     fn find_viewport_size(&mut self, view_rects: &[ClipRect; 4]) -> Option<ViewportSize> {
         let index = self.tab().active_view;
         let view_rect = view_rects[index];
+        let top = if self.view(index).solver().page_find().is_some() {
+            self.calculate_find_bar_rect(index, view_rect).max_y
+        } else {
+            view_rect.min_y
+        };
         let [w, h] = calculate_logical_viewport(view_rect, self.view(index).scale_permille());
         let display = self.display_scale_permille;
         let scaling_pct = (display != DEFAULT_SCALE_PERMILLE).then(|| (u32::from(display) + 5) / 10);
@@ -3560,12 +3622,12 @@ impl Shell {
         let box_w = text_w + 2 * pad_x;
         let box_h = metrics.find_size(font_size).line_height() + 2 * pad_y;
         // The box is not clipped, so a View too small for it would see it painted over its bar or the pane beside it
-        if i32::from(view_rect.width()) < box_w || i32::from(view_rect.height()) < box_h {
+        if i32::from(view_rect.width()) < box_w || view_rect.max_y - top < box_h {
             return None;
         }
         Some(ViewportSize {
             text,
-            rect: ClipRect::from_viewport(view_rect.max_x - box_w, view_rect.min_y, box_w, box_h),
+            rect: ClipRect::from_viewport(view_rect.max_x - box_w, top, box_w, box_h),
         })
     }
 
@@ -3573,7 +3635,7 @@ impl Shell {
         self.cancel_pointer_buttons();
         self.view_mut(index).input.tooltips.clear();
         if index == self.tab().active_view {
-            self.close_address_edit();
+            self.close_bar_edit();
         }
         self.tab_mut().open_error = None;
         if self.tabs[self.active].views[index].reload(&self.net, &mut self.pins) {
@@ -3607,7 +3669,7 @@ impl Shell {
         self.wheel_latch = None;
         if self.tab().views.len() > 1 {
             self.end_drag();
-            self.blur_address_edit();
+            self.blur_bar_edit();
             self.devtools.inspected_element = None;
             self.tab().views[index].cancel_loads(&self.net);
             self.tab_mut().remove_view(index);
@@ -3645,7 +3707,7 @@ impl Shell {
         match opened {
             Ok(view) if in_new_view => self.show_in_new_view(view, window_w, window_h),
             Ok(view) => {
-                self.close_address_edit();
+                self.close_bar_edit();
                 self.tab_mut().open_error = None;
                 self.open_tab(Ok(view), window_w, window_h);
             }
@@ -3664,7 +3726,7 @@ impl Shell {
     // Close DevTools so it does not cover the editor pane.
     fn edit_app_colors(&mut self, window_w: u32, window_h: u32) {
         let app = self.active_view();
-        let Some(id) = app.calculate_app_color_id() else {
+        let Some(id) = app.calculate_app_hash() else {
             return;
         };
         let name = app.format_app_name().into_owned();
@@ -3739,11 +3801,11 @@ impl Shell {
             return;
         }
         self.input.pressed_shell_id = shell_hot_id;
-        if self.is_active_address(shell_hot_id)
-            && let Mode::EditingAddress { is_dragging, .. } = &mut self.mode
+        if self.focused_bar_id() == Some(shell_hot_id)
+            && let Mode::EditingBar { is_dragging, .. } = &mut self.mode
         {
             *is_dragging = true;
-            self.place_address_caret((!self.modifiers.shift_key()).then_some(unit));
+            self.place_bar_caret((!self.modifiers.shift_key()).then_some(unit));
             return;
         }
         if matches!(self.mode, Mode::Idle) && self.select_text_to_pointer(None, unit, None) {
@@ -3959,7 +4021,7 @@ impl Shell {
         let Some(index) = self.find_pointer_view(self.find_shell_hot_id()) else {
             return false;
         };
-        let is_free = matches!(self.mode, Mode::Idle | Mode::EditingAddress { .. });
+        let is_free = matches!(self.mode, Mode::Idle | Mode::EditingBar { .. });
         let [pointer_x, pointer_y] = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
         let view = self.view(index);
         // The middle press takes the innermost container with room on either axis, and moves it on every axis it has room on
@@ -4040,7 +4102,7 @@ impl Shell {
                 }
                 true
             }
-            Mode::EditingAddress { is_dragging, .. } => mem::take(is_dragging),
+            Mode::EditingBar { is_dragging, .. } => mem::take(is_dragging),
             _ => false,
         }
     }
@@ -4301,17 +4363,20 @@ impl Shell {
 
     // A press on the bar of another View or on a bar out of its edit starts the edit with the whole address selected, as
     // a left press does, and a bar in its edit keeps its selection
-    fn open_address_menu(&mut self, index: usize) {
-        if index != self.tab().active_view || self.address_edit().is_none() {
+    fn open_bar_menu(&mut self, index: usize, field: BarField) {
+        if index != self.tab().active_view || self.focused_bar() != Some(field) {
             self.activate_view(index);
-            self.focus_address();
+            match field {
+                BarField::Address => self.focus_address(),
+                BarField::Find => self.focus_find(),
+            }
         }
         let items = self
-            .address_edit()
-            .map(|edit| collect_edit_items(edit, true))
+            .bar_edit()
+            .map(|edit| collect_edit_items(edit, field == BarField::Address))
             .unwrap_or_default();
         let at = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
-        self.open_context_menu(MenuPlace::Address, items, at);
+        self.open_context_menu(MenuPlace::BarField, items, at);
     }
 
     // The point is in the device pixels of the window
@@ -4390,12 +4455,16 @@ impl Shell {
         let selects_page = is_running && edit.is_none();
         let shows_key = is_running && view.shown_key().is_some();
         let has_app_theme = self.settings.values.app_theme != AppTheme::Off;
-        let app = view.calculate_app_color_id().filter(|_| is_running && has_app_theme);
+        let app = view.calculate_app_hash().filter(|_| is_running && has_app_theme);
         if selects_page || shows_key || app.is_some() {
             items.push(MENU_LINE);
         }
         if selects_page {
             items.push(MenuEntry::new(ITEM_SELECT_ALL, "Select all", true));
+            items.push(MenuEntry {
+                shortcut: find_shortcut_label(ShellAction::Find).unwrap_or_default(),
+                ..MenuEntry::new(ITEM_FIND, "Find in page", true)
+            });
         }
         if shows_key {
             items.push(MenuEntry::new(ITEM_ORIGIN_KEY, "Origin & key...", !self.is_app_mode));
@@ -4449,7 +4518,7 @@ impl Shell {
                     self.apply_page_item(id, index, field, link, [window_w, window_h]);
                 }
             }
-            MenuPlace::Address => self.apply_text_item(id, window_w, window_h),
+            MenuPlace::BarField => self.apply_text_item(id, window_w, window_h),
         }
         true
     }
@@ -4478,7 +4547,7 @@ impl Shell {
     ) {
         let view = self.view(index);
         let has_field_focus = index == self.tab().active_view
-            && self.address_edit().is_none()
+            && self.bar_edit().is_none()
             && (view.input.field_edit.as_ref()).is_some_and(|edit| field != 0 && edit.id == field);
         match id {
             ITEM_OPEN_LINK_TAB | ITEM_OPEN_LINK_VIEW => {
@@ -4501,7 +4570,7 @@ impl Shell {
             ITEM_RELOAD => self.reload_view(index, window_w, window_h),
             ITEM_ORIGIN_KEY => self.open_key_popover(index),
             ITEM_APP_COLORS => {
-                if let Some(app) = view.calculate_app_color_id() {
+                if let Some(app) = view.calculate_app_hash() {
                     let name = view.format_app_name().into_owned();
                     self.settings.toggle_app_colors(&app, &name);
                     self.rebuild_from_settings();
@@ -4513,6 +4582,7 @@ impl Shell {
                 }
             }
             ITEM_SELECT_ALL if field == 0 => self.select_page_text(index),
+            ITEM_FIND => self.open_find(index),
             _ if has_field_focus => self.apply_text_item(id, window_w, window_h),
             _ => {}
         }
@@ -4571,7 +4641,7 @@ impl Shell {
             Key::Named(NamedKey::F10) => modifiers.shift_key(),
             _ => false,
         };
-        if !is_key || has_other_modifier || self.address_edit().is_some() {
+        if !is_key || has_other_modifier || self.bar_edit().is_some() {
             return None;
         }
         if repeat || self.open_popover.is_some() {
@@ -4587,18 +4657,18 @@ impl Shell {
         let closed_popover = !is_on_popover && self.close_popover();
         let is_on_menu = is_on_popover && matches!(self.open_popover, Some(ShellPopover::Context(_)));
         // @INVARIANT A press on a tab, on the new tab button or on Settings of the refusal leaves the typed address open, so
-        // the tab switch can keep it in its tab
+        // the tab switch can keep it in its tab. A press on a disabled button does not change the focus
         let closed_edit = !is_on_menu
-            && ![DISMISS_OPEN_ERROR, NEW_TAB, OPEN_SEARCH_SETTINGS].contains(&shell_clicked_id)
-            && !self.is_active_address(shell_clicked_id)
+            && ![DISABLED_ID, DISMISS_OPEN_ERROR, NEW_TAB, OPEN_SEARCH_SETTINGS].contains(&shell_clicked_id)
+            && !self.is_on_focused_bar(shell_clicked_id)
             && self.find_tab_by_id(shell_clicked_id).is_none()
-            && self.blur_address_edit();
+            && self.blur_bar_edit();
         closed_popover || closed_edit
     }
 
     fn activate_view(&mut self, index: usize) {
         if index != self.tab().active_view {
-            self.blur_address_edit();
+            self.blur_bar_edit();
             let previous = mem::replace(&mut self.tab_mut().active_view, index);
             self.blur_view(previous);
             self.close_context_menu_by_host(previous);
@@ -5074,7 +5144,7 @@ impl Shell {
             view.set_key_status(self.pins.read_key_status(remote));
         }
         view.change_route(address, write);
-        self.close_address_edit();
+        self.close_bar_edit();
         self.close_page_menu(index);
     }
 
@@ -5116,7 +5186,7 @@ impl Shell {
     }
 
     fn start_view_load(&mut self, index: usize, request: LoadRequest, window_w: u32, window_h: u32) {
-        self.close_address_edit();
+        self.close_bar_edit();
         self.tab_mut().open_error = None;
         let view = &mut self.tabs[self.active].views[index];
         if view.start_load(request, &self.net, &mut self.pins) {
@@ -5138,7 +5208,7 @@ impl Shell {
             Err(message) => return self.tab_mut().open_error = Some(message.into()),
         };
         self.release_replaced_view(index);
-        self.close_address_edit();
+        self.close_bar_edit();
         let tab = &mut self.tabs[self.active];
         tab.views[index].cancel_loads(&self.net);
         tab.views[index].replace(view, write);
@@ -5428,13 +5498,13 @@ impl Shell {
         let from = self.scale_permille();
         let to = compose_scale(display, values.ui_zoom_pct);
         if to != from {
-            let address = match &mut self.mode {
-                Mode::EditingAddress { edit, .. } => Some(edit),
+            let edited = match &mut self.mode {
+                Mode::EditingBar { edit, .. } => Some(edit),
                 _ => None,
             };
             let views = self.tabs.iter_mut().flat_map(|tab| &mut tab.views);
             let drafts = views.filter_map(|view| view.address_draft.as_mut());
-            for edit in drafts.chain(address) {
+            for edit in drafts.chain(edited) {
                 edit.rescale(from, to);
             }
             self.shell_solver.set_scale(to);
@@ -5557,23 +5627,30 @@ impl Shell {
             view.close_context_menu();
             view.input.queue.right_click = Default::default();
         }
-        if let Mode::EditingAddress { edit, .. } = mem::replace(&mut self.mode, Mode::Idle) {
+        if let Mode::EditingBar { field, edit, .. } = mem::replace(&mut self.mode, Mode::Idle) {
             let tab = self.tab_mut();
-            tab.has_address_focus = true;
-            let index = tab.active_view;
-            tab.views[index].address_draft = Some(edit);
+            tab.focused_bar = Some(field);
+            if field == BarField::Address {
+                let index = tab.active_view;
+                tab.views[index].address_draft = Some(edit);
+            }
         }
     }
 
     fn enter_active_tab(&mut self) {
         let index = self.tab().active_view;
-        if mem::take(&mut self.tab_mut().has_address_focus)
-            && let Some(edit) = self.view_mut(index).address_draft.take()
-        {
-            self.mode = Mode::EditingAddress {
-                edit,
-                is_dragging: false,
-            };
+        match self.tab_mut().focused_bar.take() {
+            Some(BarField::Address) => {
+                if let Some(edit) = self.view_mut(index).address_draft.take() {
+                    self.mode = Mode::EditingBar {
+                        field: BarField::Address,
+                        edit,
+                        is_dragging: false,
+                    };
+                }
+            }
+            Some(BarField::Find) => self.focus_find(),
+            None => {}
         }
         self.revealed_view = self.find_reveal_zone_view();
         self.update_visibility();
@@ -5595,6 +5672,13 @@ impl Shell {
     }
 
     fn find_shortcut_id(&self, event: &KeyEvent, is_shortcut: bool) -> Option<u64> {
+        if event.logical_key == Key::Named(NamedKey::Enter)
+            && self.focused_bar() == Some(BarField::Find)
+            && (self.modifiers - ModifiersState::SHIFT).is_empty()
+        {
+            let is_backward = self.modifiers.shift_key();
+            return self.find_action_id(ShellAction::StepFind { is_backward });
+        }
         let active_view = self.tab().active_view as u32;
         let Some(action) = find_shortcut_action(event, self.modifiers) else {
             return is_shortcut
@@ -5606,7 +5690,14 @@ impl Shell {
 
     fn find_action_id(&self, action: ShellAction) -> Option<u64> {
         let active_view = self.tab().active_view as u32;
-        if self.is_app_mode && !matches!(action, ShellAction::Back | ShellAction::Forward | ShellAction::DevTools) {
+        // The keys of the find bar go to the app while they have no bar to act on
+        let is_passed_on = match action {
+            ShellAction::StepFind { .. } => self.active_view().solver().page_find().is_none(),
+            ShellAction::MatchCase => self.focused_bar() != Some(BarField::Find),
+            ShellAction::Back | ShellAction::Forward | ShellAction::DevTools | ShellAction::Find => false,
+            _ => self.is_app_mode,
+        };
+        if is_passed_on {
             return None;
         }
         if matches!(action, ShellAction::DevTools) && !self.allows_devtools {
@@ -5629,6 +5720,10 @@ impl Shell {
             ShellAction::CloseTab => item_id(TAB_CLOSE_ID_NAME, self.tab().serial),
             ShellAction::CloseView => item_id(VIEW_CLOSE_ID_NAME, active_view),
             ShellAction::FocusAddress => item_id(ADDRESS_ID_NAME, active_view),
+            ShellAction::Find => OPEN_FIND,
+            ShellAction::StepFind { is_backward: true } => item_id(FIND_PREVIOUS_ID_NAME, active_view),
+            ShellAction::StepFind { is_backward: false } => item_id(FIND_NEXT_ID_NAME, active_view),
+            ShellAction::MatchCase => item_id(FIND_CASE_ID_NAME, active_view),
         })
     }
 
@@ -5647,7 +5742,9 @@ impl Shell {
         self.end_drag();
         self.blur_view(self.tab().active_view);
         self.release_held_keys();
-        if let Some(edit) = self.address_edit_mut() {
+        if self.focused_bar() == Some(BarField::Address)
+            && let Some(edit) = self.bar_edit_mut()
+        {
             edit.select_all();
             return;
         }
@@ -5660,35 +5757,148 @@ impl Shell {
         if let Some(draft) = draft {
             edit.take_history(draft);
         }
-        self.mode = Mode::EditingAddress {
+        self.mode = Mode::EditingBar {
+            field: BarField::Address,
             edit,
             is_dragging: false,
         };
     }
 
-    fn close_address_edit(&mut self) -> bool {
-        let is_editing = matches!(self.mode, Mode::EditingAddress { .. });
+    fn open_find(&mut self, index: usize) {
+        self.activate_view(index);
+        let selected = self
+            .collect_page_selection(index)
+            .filter(|text| text.len() <= MAX_QUERY_BYTES && !text.contains('\n'));
+        if selected.is_some() || self.view(index).solver().page_find().is_none() {
+            let query = selected.unwrap_or_else(|| self.last_query.clone());
+            self.last_query.clone_from(&query);
+            let matches_case = self.matches_case;
+            self.view_mut(index).open_find(query, matches_case);
+        }
+        self.focus_find();
+    }
+
+    fn focus_find(&mut self) {
+        let index = self.tab().active_view;
+        let Some(find) = self.view(index).solver().page_find() else {
+            return;
+        };
+        let edit = TextEdit::new(&find.query, MAX_QUERY_BYTES, false, false);
+        self.end_drag();
+        self.blur_bar_edit();
+        self.blur_view(index);
+        self.release_held_keys();
+        self.mode = Mode::EditingBar {
+            field: BarField::Find,
+            edit,
+            is_dragging: false,
+        };
+    }
+
+    fn close_find(&mut self, index: usize) -> bool {
+        if self.view(index).solver().page_find().is_none() {
+            return false;
+        }
+        self.solve_view_hit_test(index);
+        let found = self.view_mut(index).close_find();
+        if self.focused_bar() == Some(BarField::Find) {
+            self.close_bar_edit();
+        }
+        if let Some(found) = found {
+            self.clear_text_selections();
+            if let Some((id, bytes)) = self.view_mut(index).select_match(found) {
+                self.focus_field(index, id);
+                self.view_mut(index).select_field_text(bytes);
+            }
+        }
+        self.input.pending_shell_change = true;
+        true
+    }
+
+    fn resolve_find_control(&self, id: u64) -> Option<(&'static str, usize)> {
+        FIND_BAR_ID_NAMES
+            .into_iter()
+            .find_map(|name| Some((name, self.find_view_index(name, id)?)))
+    }
+
+    fn apply_find_control(&mut self, name: &str, index: usize) {
+        match name {
+            FIND_ID_NAME => self.focus_find(),
+            FIND_NEXT_ID_NAME => self.view_mut(index).step_find(1),
+            FIND_PREVIOUS_ID_NAME => self.view_mut(index).step_find(-1),
+            FIND_CLOSE_ID_NAME => _ = self.close_find(index),
+            FIND_CASE_ID_NAME => {
+                if let Some(find) = self.view(index).solver().page_find() {
+                    let query = find.query.clone();
+                    self.matches_case = !find.matches_case;
+                    let matches_case = self.matches_case;
+                    self.view_mut(index).set_find_query(&query, matches_case);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn place_find_bars(&mut self, view_rects: &[ClipRect; 4]) {
+        for (index, &view_rect) in view_rects.iter().enumerate().take(self.tab().views.len()) {
+            let view = self.view(index);
+            let Some(find) = view.solver().page_find().filter(|_| !view.has_glide()) else {
+                continue;
+            };
+            let bar = self.calculate_find_bar_rect(index, view_rect);
+            let is_find_left = (find.shown_rect()).is_some_and(|shown| !shown.intersect(bar).is_empty());
+            self.view_mut(index).is_find_left = is_find_left;
+        }
+    }
+
+    // The place of the find bar at the right, one row lower while an address bar that hides shows over the View
+    fn calculate_find_bar_rect(&self, index: usize, view_rect: ClipRect) -> ClipRect {
+        let [bar_w, bar_h, band] = [FIND_BAR_WIDTH, BAR_HEIGHT, SCROLLBAR_BAND_PX].map(|px| self.to_device(px));
+        let is_under_address =
+            self.is_address_bar_shown(index) && !is_bar_always_shown(self.view(index), self.shows_address_bars());
+        let top = view_rect.min_y + if is_under_address { bar_h } else { 0 };
+        ClipRect::from_viewport(view_rect.max_x - band - bar_w, top, bar_w, bar_h)
+    }
+
+    fn is_address_bar_shown(&self, index: usize) -> bool {
+        let tab = self.tab();
+        let view = &tab.views[index];
+        let is_edited = self.focused_bar() == Some(BarField::Address);
+        !self.is_app_mode
+            && (is_bar_always_shown(view, self.shows_address_bars())
+                || index == tab.active_view && (is_edited || tab.open_error.is_some())
+                || self.revealed_view == Some(index)
+                || view.build_banner().is_some()
+                || view.load_banner().is_some()
+                || view.has_pending_load()
+                || self.find_key_popover_view() == Some(index)
+                || view.bar_reveal != BarReveal::None)
+    }
+
+    // Ends the edit of the bar and drops a typed address. A find bar stays open with its query
+    fn close_bar_edit(&mut self) -> bool {
+        let is_editing = matches!(self.mode, Mode::EditingBar { .. });
         if is_editing {
             self.mode = Mode::Idle;
-            self.close_nak_menu_if(|place| matches!(place, MenuPlace::Address));
+            self.close_nak_menu_if(|place| matches!(place, MenuPlace::BarField));
         }
         self.input.pending_shell_change |= is_editing;
         is_editing
     }
 
-    fn blur_address_edit(&mut self) -> bool {
-        let mut edit = match mem::replace(&mut self.mode, Mode::Idle) {
-            Mode::EditingAddress { edit, .. } => edit,
+    fn blur_bar_edit(&mut self) -> bool {
+        let (field, mut edit) = match mem::replace(&mut self.mode, Mode::Idle) {
+            Mode::EditingBar { field, edit, .. } => (field, edit),
             mode => {
                 self.mode = mode;
                 return false;
             }
         };
         edit.apply_ime(&Ime::Disabled);
-        self.close_nak_menu_if(|place| matches!(place, MenuPlace::Address));
+        self.close_nak_menu_if(|place| matches!(place, MenuPlace::BarField));
         let index = self.tab().active_view;
         let view = self.view_mut(index);
-        if edit.text() != view.format_address() {
+        if field == BarField::Address && edit.text() != view.format_address() {
             view.address_draft = Some(edit);
         }
         self.input.pending_shell_change = true;
@@ -5763,11 +5973,18 @@ impl Shell {
 
     fn edit_focused_text(&mut self, apply: impl FnOnce(&mut TextEdit) -> bool) -> bool {
         let now = Instant::now();
-        if let Some(edit) = self.address_edit_mut() {
-            edit.note_input_time(now);
-            return apply(edit);
-        }
         let index = self.tab().active_view;
+        if let Mode::EditingBar { field, edit, .. } = &mut self.mode {
+            edit.note_input_time(now);
+            let is_handled = apply(edit);
+            if edit.take_change() && *field == BarField::Find {
+                self.last_query.replace_range(.., edit.text());
+                let view = &mut self.tabs[self.active].views[index];
+                let matches_case = view.solver().page_find().is_some_and(|find| find.matches_case);
+                view.set_find_query(&self.last_query, matches_case);
+            }
+            return is_handled;
+        }
         let view = self.view_mut(index);
         let holds_host_page = view.holds_host_page();
         let Some(field) = &mut view.input.field_edit else {
@@ -6215,8 +6432,7 @@ impl Shell {
                     | NamedKey::PageDown
             )
         );
-        if !is_control_key || self.modifiers.control_key() || self.modifiers.alt_key() || self.address_edit().is_some()
-        {
+        if !is_control_key || self.modifiers.control_key() || self.modifiers.alt_key() || self.bar_edit().is_some() {
             return None;
         }
         let index = self.tab().active_view;
@@ -6305,7 +6521,7 @@ impl Shell {
         let index = self.tab().active_view;
         let view = self.view(index);
         let field = view.input.field_edit.as_ref();
-        let takes_page_step = self.address_edit().is_none()
+        let takes_page_step = self.bar_edit().is_none()
             && view.is_themes_page()
             && field.is_none_or(|field| find_draft_field(field.id).is_some());
         if !takes_page_step || !self.settings.step_draft_history(is_redo) {
@@ -6334,14 +6550,16 @@ impl Shell {
         edit.apply_key(event, is_shortcut, extends_selection)
     }
 
-    fn place_address_caret(&mut self, pressed_unit: Option<TextUnit>) -> bool {
-        let address = item_id(ADDRESS_ID_NAME, self.tab().active_view as u32);
-        let Mode::EditingAddress { edit, .. } = &mut self.mode else {
+    fn place_bar_caret(&mut self, pressed_unit: Option<TextUnit>) -> bool {
+        let Some(field_id) = self.focused_bar_id() else {
+            return false;
+        };
+        let Mode::EditingBar { edit, .. } = &mut self.mode else {
             return false;
         };
         let unit = pressed_unit.unwrap_or(edit.selection_unit());
         let Some(byte) = self.shell_solver.find_input_byte_at(
-            address,
+            field_id,
             self.input.pointer_x.into(),
             self.input.pointer_y.into(),
             unit != TextUnit::Char,
@@ -6448,7 +6666,7 @@ impl Shell {
 
     fn collect_text_to_copy(&self) -> Option<String> {
         let field = self.active_view().input.field_edit.as_ref();
-        match self.address_edit().or(field.map(|field| &field.edit)) {
+        match self.bar_edit().or(field.map(|field| &field.edit)) {
             Some(edit) => edit.selected_text().map(str::to_owned),
             None => self
                 .shell_selection
@@ -6462,14 +6680,18 @@ impl Shell {
         }
     }
 
-    fn build_focused_address(&self) -> Option<FocusedField> {
-        let edit = self.address_edit()?;
-        let address = item_id(ADDRESS_ID_NAME, self.tab().active_view as u32);
-        Some(edit.to_focused_field(address))
+    fn build_focused_bar(&self) -> Option<FocusedField> {
+        Some(self.bar_edit()?.to_focused_field(self.focused_bar_id()?))
     }
 
-    fn is_active_address(&self, shell_id: u64) -> bool {
-        shell_id == item_id(ADDRESS_ID_NAME, self.tab().active_view as u32)
+    fn is_on_focused_bar(&self, shell_id: u64) -> bool {
+        let active_view = self.tab().active_view;
+        match self.focused_bar() {
+            Some(BarField::Find) => {
+                (self.resolve_find_control(shell_id)).is_some_and(|(_, index)| index == active_view)
+            }
+            _ => shell_id == item_id(ADDRESS_ID_NAME, active_view as u32),
+        }
     }
 
     fn calculate_view_rects(&self) -> [ClipRect; 4] {
@@ -6545,15 +6767,17 @@ impl Shell {
     }
 
     fn apply_escape(&mut self) -> bool {
-        if self.open_popover.is_none() && self.address_edit().is_none() {
-            return self.dismiss_innermost_layer();
-        }
         if matches!(self.open_popover, Some(ShellPopover::Context(_))) {
             return self.close_popover();
         }
-        self.close_popover();
-        self.close_address_edit();
-        true
+        let index = self.tab().active_view;
+        let closed_popover = self.close_popover();
+        match self.focused_bar() {
+            Some(BarField::Address) => self.close_bar_edit(),
+            _ if closed_popover => true,
+            Some(BarField::Find) => self.close_find(index),
+            None => self.dismiss_innermost_layer() || self.close_find(index),
+        }
     }
 
     /// Clears the open popover. A key popover leaves the bar of its View revealed while that bar holds the pointer.
@@ -6638,6 +6862,20 @@ impl Shell {
             ..pane
         };
         bar.contains(self.input.pointer_x.into(), self.input.pointer_y.into())
+            || self.is_pointer_in_find_bar(view_index)
+    }
+
+    // A disabled arrow does not name its View, so it counts for the one it lies over
+    fn is_pointer_in_find_bar(&self, view_index: usize) -> bool {
+        if self.view(view_index).solver().page_find().is_none() {
+            return false;
+        }
+        let [pointer_x, pointer_y] = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
+        let view_under = match self.find_shell_hot_id() {
+            DISABLED_ID => (self.tab()).find_view_at(self.body_rect, pointer_x, pointer_y),
+            id => self.resolve_find_control(id).map(|(_, index)| index),
+        };
+        view_under == Some(view_index)
     }
 
     fn has_hover_changed(&self, shell_hot_id: u64) -> bool {
@@ -6841,7 +7079,7 @@ impl Shell {
             Mode::Dragging(Drag::Divider(divider)) => divider,
             Mode::Dragging(Drag::DevTools(drag)) => drag.edge,
             Mode::Dragging(Drag::Guest { cursor, .. }) => return cursor,
-            Mode::Dragging(Drag::Text { .. } | Drag::Field { .. }) | Mode::EditingAddress { is_dragging: true, .. } => {
+            Mode::Dragging(Drag::Text { .. } | Drag::Field { .. }) | Mode::EditingBar { is_dragging: true, .. } => {
                 return CursorIcon::Text;
             }
             Mode::Dragging(Drag::Scrollbar { .. } | Drag::ScrollbarTrack { .. } | Drag::Value { .. }) => {
@@ -7036,7 +7274,8 @@ impl Shell {
     }
 
     // Ends the held button, the link press, the drag, the capture and the wheel latch of the View `index` of the active
-    // tab and the address edit of the active View once a load replaced that View, without an event to the new guest
+    // tab and the bar edit of the active View once a load replaced that View, without an event to the new guest. The edit of
+    // a find bar that the new View has too goes on
     fn release_replaced_view(&mut self, index: usize) {
         self.close_page_menu(index);
         if self.input.pointer_guest_view == Some(index) {
@@ -7051,8 +7290,9 @@ impl Shell {
         }
         self.end_drag();
         self.wheel_latch = None;
-        if index == self.tab().active_view {
-            self.close_address_edit();
+        let keeps_edit = self.focused_bar() == Some(BarField::Find) && self.view(index).solver().page_find().is_some();
+        if index == self.tab().active_view && !keeps_edit {
+            self.close_bar_edit();
         }
     }
 
@@ -7196,7 +7436,7 @@ enum MenuPlace {
         field: u64,
         link: Option<Result<ResolvedTarget, String>>,
     },
-    Address,
+    BarField,
 }
 
 #[derive(Copy, Clone)]
@@ -7215,8 +7455,28 @@ enum LinkOpening {
 enum Mode {
     Idle,
     Dragging(Drag),
-    EditingAddress { edit: TextEdit, is_dragging: bool },
+    EditingBar {
+        field: BarField,
+        edit: TextEdit,
+        is_dragging: bool,
+    },
     Captured(Capture),
+}
+
+/// A text field of a bar of the active View that takes the keys.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum BarField {
+    Address,
+    Find,
+}
+
+impl BarField {
+    fn id_name(self) -> &'static str {
+        match self {
+            Self::Address => ADDRESS_ID_NAME,
+            Self::Find => FIND_ID_NAME,
+        }
+    }
 }
 
 struct PickerColor {

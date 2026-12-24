@@ -6993,6 +6993,29 @@ fn keys_and_presses_at_line_end_land_after_overflowing_spaces() {
     assert_eq!([press(false), press(true)], [Some(3), Some(0)]);
 }
 
+// Catches a box for each match behind the cut of a text, a hidden active match without its frame, and a frame without
+// elements that keeps the matches of the frame before
+#[test]
+fn the_matches_past_the_cut_share_one_box_and_an_empty_frame_has_none() {
+    let mut solver = LayoutSolver::new();
+    let style = Style::new().w(100).text_color(HOST_TEXT_COLOR).ellipsis();
+    solver.begin_host_frame(0).text(style, &"row ".repeat(20));
+    solver.open_find("row".to_owned(), false, None);
+    solver.step_find(-1);
+    let boxes = collect_boxes(&solve_painted(&mut solver, [-1, -1], 0));
+    let [shown @ .., last] = boxes.as_slice() else {
+        panic!("the matches draw no box");
+    };
+    let ends_before = |pair: &[GpuPrimitive]| pair[0].pos[0] + pair[0].size[0] <= pair[1].pos[0];
+    assert!(!shown.is_empty() && boxes.windows(2).all(ends_before));
+    assert!(last.border_color != 0 && shown.iter().all(|shown| shown.border_color == 0));
+
+    solver.swap_frame(&mut CapturedFrame::default());
+    solve_painted(&mut solver, [-1, -1], 0);
+    let find = solver.page_find().unwrap();
+    assert!(find.count() == 0 && find.shown_rect().is_none() && !find.awaits_solve());
+}
+
 // Catches a press on `…` that lands on a hidden character under it, a selection of hidden bytes that leaves `…` unmarked,
 // and a copy that keeps only the drawn characters.
 #[test]
