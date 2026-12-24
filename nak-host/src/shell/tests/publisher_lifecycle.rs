@@ -18,6 +18,7 @@ const PUBLIC_HOST: &str = "publisher.example";
 const APP_ID: [u8; 16] = *b"publisher-life-1";
 const PANIC_FUNCTION: &str = "crash::unwrap_missing_value";
 const NULL_WRITE_FUNCTION: &str = "crash::write_through_null_pointer";
+const CRASH_SOURCE: &str = "crash/src/main.rs";
 const STALE_PANIC_FUNCTION: &str = "crash::unwrap_absent_value";
 const STALE_TABLE_NOTICE: &str = "warning: Skipped app.sym (from another build)";
 const STOPPED_LINE: &str = "Stopped at pc ";
@@ -78,7 +79,7 @@ fn a_published_app_goes_from_a_faulting_release_through_refused_keys_to_a_key_ro
 
     let crash_points = find_crash_points(shell.view(0));
     click_view_element(&mut shell, &mut buffers, CRASH_PANIC);
-    let named = format!("({PANIC_FUNCTION}+0x");
+    let named = format!("({PANIC_FUNCTION} at {CRASH_SOURCE}:");
     draw_until(&mut shell, &mut buffers, "the fault names its function", |shell| {
         read_banner(shell).is_some_and(|text| text.contains(&named))
     });
@@ -86,7 +87,7 @@ fn a_published_app_goes_from_a_faulting_release_through_refused_keys_to_a_key_ro
     assert!(banner.contains(&format!(" in build {}", serving.build_id)), "{banner}");
     check_stopped_pane_ignores_input(&mut shell, &mut buffers, crash_points);
     navigate(&mut shell, link("/app/null-write", None));
-    let named = format!("({NULL_WRITE_FUNCTION}+0x");
+    let named = format!("({NULL_WRITE_FUNCTION} at {CRASH_SOURCE}:");
     draw_until(
         &mut shell,
         &mut buffers,
@@ -113,7 +114,10 @@ fn a_published_app_goes_from_a_faulting_release_through_refused_keys_to_a_key_ro
         },
     );
     let banner = read_banner(&shell).unwrap();
-    assert!(banner.contains(" at pc 0x") && !banner.contains("+0x"), "{banner}");
+    assert!(
+        banner.contains(" at pc 0x") && !banner.contains(CRASH_SOURCE),
+        "{banner}"
+    );
     assert!(banner.contains(&format!(" in build {}", serving.build_id)), "{banner}");
 
     let fix = StageServer::start("fix", counter(2, &genesis), SymbolFile::OfTheBuild);

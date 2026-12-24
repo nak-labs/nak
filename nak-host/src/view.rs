@@ -40,7 +40,7 @@ use crate::os::thread_time::read_thread_cpu_us;
 use crate::pages::{CatalogOrigin, CatalogPage, HostPage, build_pin_failure_page, build_status_page};
 use crate::pins::{HostPin, KeyStatus, PinExpectation, PinStore, PublisherKey, parse_app_identity};
 use crate::renderer::{ImageKey, ImageSource, ImageTable};
-use crate::sandbox::{FaultCallers, GuestFault, NakInstance, SandboxTrap, VerifiedNak, verify_nak, verify_viewer};
+use crate::sandbox::{GuestFault, NakInstance, SandboxTrap, VerifiedNak, verify_nak, verify_viewer};
 use crate::scale::resolve_scale_permille;
 use crate::scroll::{
     HORIZONTAL, SCROLL_AXIS_BITS, SCROLL_BITS, SavedScroll, ScrollStates, ScrollTarget, ScrollThumb, Scrollbar,
@@ -4543,10 +4543,11 @@ impl View {
         let (ViewSource::Guest(guest), ViewState::Failed(ViewError::Guest(fault))) = (&self.source, &self.state) else {
             return None;
         };
-        let callers = guest.fault_callers().map_or(&[][..], |callers| &callers.pcs);
         Some(FaultLookup {
             sym_hash: guest.sym_hash,
-            pcs: iter::once(fault.pc).chain(callers.iter().copied()).collect(),
+            pcs: iter::once(fault.pc)
+                .chain(guest.fault_callers().iter().copied())
+                .collect(),
         })
     }
 
@@ -4555,20 +4556,9 @@ impl View {
             return;
         };
         let symbols = symbols.into_iter().chain(iter::repeat_with(|| None));
-        let mut frames: Vec<FaultFrame> = (pcs.iter().zip(symbols))
+        let frames: Vec<FaultFrame> = (pcs.iter().zip(symbols))
             .map(|(&pc, symbol)| FaultFrame { pc, symbol })
             .collect();
-        let leaf_call_target = guest.fault_callers().and_then(|callers| callers.leaf_call_target);
-        if let Some(target) = leaf_call_target
-            && let Some(FaultFrame {
-                pc,
-                symbol: Some(symbol),
-            }) = frames.first()
-            && target != pc - symbol.offset()
-            && frames.len() > 1
-        {
-            frames.remove(1);
-        }
         let Some((at, callers)) = frames.split_first() else {
             return;
         };
@@ -4588,10 +4578,7 @@ impl View {
             .collect();
         let place = match &guest.fault_symbol {
             FaultSymbol::Resolved(place) => Cow::Borrowed(place.as_str()),
-            _ => {
-                let callers = guest.fault_callers().map_or(&[][..], |callers| &callers.pcs);
-                Cow::Owned(format_call_chain(pc, callers.iter().copied()))
-            }
+            _ => Cow::Owned(format_call_chain(pc, guest.fault_callers().iter().copied())),
         };
         format!("{place} in build {build_id}")
     }
@@ -4823,10 +4810,10 @@ impl Guest {
         }
     }
 
-    fn fault_callers(&self) -> Option<&FaultCallers> {
+    fn fault_callers(&self) -> &[u32] {
         match &self.instance {
-            InstanceState::Ready { instance, .. } => Some(instance.fault_callers()),
-            _ => None,
+            InstanceState::Ready { instance, .. } => instance.fault_callers(),
+            _ => &[],
         }
     }
 }

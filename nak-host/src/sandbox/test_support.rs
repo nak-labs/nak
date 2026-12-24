@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 pub(crate) use super::guest_programs::*;
 use super::interpreter::Cpu;
-pub(crate) use super::interpreter::{A0, A7, EBREAK, ECALL, RA, UNIMP};
+pub(crate) use super::interpreter::{A0, A7, EBREAK, ECALL, UNIMP};
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 use super::jit::NativeCode;
 use super::verify_nak;

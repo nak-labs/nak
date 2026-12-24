@@ -43,7 +43,8 @@ getrandom = { version = "0.3.4", default-features = false }
 # Markdown pages
 pulldown-cmark = { version = "0.13.1", git = "https://github.com/pulldown-cmark/pulldown-cmark", rev = "a9dc6d93641238c5256e6e7a6a6ed072483c6e5e" }
 
-# Symbol names
+# Symbol names and source lines
+addr2line = { version = "0.27.1", default-features = false, features = ["std"] }
 rustc-demangle = "0.1.28"
 
 # Networking and transport

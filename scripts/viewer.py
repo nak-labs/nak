@@ -23,6 +23,14 @@ WRAPPER = ROOT / "scripts" / "viewer_rustc.rs"
 SEED = ROOT / "nak-pack" / "viewer" / "viewer.seed"
 OUTPUT = ROOT / "nak-pack" / "viewer" / "viewer.nak.zlib"
 COMPRESSION_LEVEL = 9
+# The settings of guests/.cargo/config.toml without the ones for crash lines, which add 35 KB to an image that ships
+# without its symbol table.
+RUST_FLAGS = " ".join([
+    "-Clink-arg=-Tlink.x",
+    "-Cllvm-args=-max-store-memset=16",
+    "-Cllvm-args=-max-store-memcpy=16",
+    "-Cllvm-args=-inline-threshold=2000",
+])
 
 
 def main():
@@ -49,9 +57,11 @@ def build_image():
         wrapper = temp / "viewer_rustc.exe"
         run(["rustc", "--edition", "2024", str(WRAPPER), "-o", str(wrapper)], cwd=ROOT)
         build = ["cargo", "build", "--quiet", "--release", "--locked", "--offline", "-p", "viewer"]
-        # Rust flags of the caller replace or extend the ones of guests/.cargo/config.toml, which changes the image.
+        # Rust flags of the caller would change the image.
         env = {name: value for name, value in os.environ.items() if not name.upper().endswith("RUSTFLAGS")}
-        run([*build, "--target-dir", str(temp)], cwd=GUESTS, env={**env, "RUSTC_WRAPPER": str(wrapper)})
+        # The signed image has the hash of the symbol table, so line numbers in it would tie the viewer to every comment.
+        env |= {"RUSTC_WRAPPER": str(wrapper), "RUSTFLAGS": RUST_FLAGS, "CARGO_PROFILE_RELEASE_DEBUG": "false"}
+        run([*build, "--target-dir", str(temp)], cwd=GUESTS, env=env)
         elf = temp / "riscv32im-unknown-none-elf" / "release" / "viewer"
         image = temp / "viewer.nak"
         pack = ["cargo", "run", "--quiet", "--locked", "--offline", "-p", "nak-pack", "--", "pack", str(elf)]

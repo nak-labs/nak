@@ -79,6 +79,15 @@ pub const BUILD_ID_BYTES: usize = 4;
 /// Printable ASCII byte range (`0x20..=0x7E`) of a symbol name inside a `.sym` file, where `is_symbol_name` also
 /// refuses a leading, trailing or doubled space.
 pub const SYM_NAME_BYTE_RANGE: RangeInclusive<u8> = 0x20..=0x7E;
+/// The start of a line of a `.sym` file with the path of a source file.
+pub const SYM_FILE_PREFIX: &str = "file ";
+/// The start of a line of a `.sym` file with the source lines of the function on the line before it, as runs of
+/// `<count>[@<file>]<+|-><lines>`. A run covers `count` instructions, or one without a count. `@` gives the byte offset
+/// of the `SYM_FILE_PREFIX` line when the file changes, and the signed number moves the line, which starts at 0. An
+/// instruction at line 0 does not have a place.
+pub const SYM_LINE_PREFIX: &str = "line ";
+/// The bytes of an `rv32im` instruction, the unit of the runs after `SYM_LINE_PREFIX`.
+pub const INSTRUCTION_BYTES: u32 = 4;
 
 /// Arena section page granularity (16 KB), a multiple of both 4 KB x86-64 pages and 16 KB ARM64 pages.
 /// Every section starts on a 16 KB boundary, and the stack, Frame Arena, and heap sizes are multiples of it.
@@ -132,6 +141,7 @@ pub const MAX_SYM_BYTES: u64 = MAX_CODE_RODATA_BYTES as u64;
 pub const MIN_ASSET_INDEX_BYTES: u32 = 8;
 /// Maximum byte length of an encoded asset index.
 pub const MAX_ASSET_INDEX_BYTES: u32 = 128 << 20;
+const NAK_CRATES: [&str; 3] = ["nak-sdk", "nak-ui", "nak-abi"];
 const FNV128_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
 const FNV128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 
@@ -596,6 +606,37 @@ pub struct FoundSymbol<'a> {
     pub offset: u32,
     /// The bytes the function covers.
     pub size: u32,
+    /// The place in the source, for a table with line numbers.
+    pub place: Option<SourcePlace<'a>>,
+}
+
+/// A line of the source of an app, from its `.sym` symbol table.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SourcePlace<'a> {
+    /// Shortened source path from the crate folder, build folder, or file name, printable ASCII accepted by
+    /// `is_symbol_name`.
+    pub file: &'a str,
+    /// The line, counted from 1.
+    pub line: u32,
+}
+
+impl SourcePlace<'_> {
+    /// Whether the file belongs to `nak-sdk`, `nak-ui`, `nak-abi` or `nak.h`, so fault reporting points to the calling
+    /// app.
+    pub fn is_in_nak(&self) -> bool {
+        let folder = self.file.split_once('/').map_or(self.file, |(folder, _)| folder);
+        let is_crate = NAK_CRATES.iter().any(|name| {
+            (folder.strip_prefix(name))
+                .is_some_and(|version| matches!(version.as_bytes(), [] | [b'-', b'0'..=b'9', ..]))
+        });
+        is_crate || self.file.rsplit('/').next() == Some("nak.h")
+    }
+}
+
+impl fmt::Display for SourcePlace<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.file, self.line)
+    }
 }
 
 /// Byte offsets of every guest section inside the 4 GB Arena, derived only from `NakHeader` sizes.
@@ -978,15 +1019,22 @@ pub fn is_symbol_name(name: &[u8]) -> bool {
 }
 
 /// Writes into `found[i]` the innermost function of a `.sym` symbol table whose range covers `pcs[i]`, or `None`, in
-/// one pass over the table. A line that does not parse as `<hex addr> <dec size> <name>` with a name that
-/// `is_symbol_name` accepts is skipped, and a table that is not UTF-8 finds no function. It does not check which build
-/// the table belongs to, so the caller compares its SHA-256 with `NakEnvelope::sym_hash` first.
+/// one pass over the table, with its place in the source when the table has one. A line that does not parse as
+/// `<hex addr> <dec size> <name>` with a name that `is_symbol_name` accepts is skipped, and a table that is not UTF-8
+/// does not find a function. It does not check which build the table belongs to, so the caller compares its SHA-256 with
+/// `NakEnvelope::sym_hash` first.
 pub fn find_symbols<'a>(table: &'a [u8], pcs: &[u32], found: &mut [Option<FoundSymbol<'a>>]) {
     found.fill(None);
     let Ok(text) = core::str::from_utf8(table) else {
         return;
     };
-    for symbol in text.lines().filter_map(parse_symbol_line) {
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let Some(symbol) = parse_symbol_line(line) else {
+            continue;
+        };
+        let runs = (lines.next_if(|line| line.starts_with(SYM_LINE_PREFIX)))
+            .and_then(|line| line.strip_prefix(SYM_LINE_PREFIX));
         for (&pc, kept) in pcs.iter().zip(found.iter_mut()) {
             let Some(offset) = pc.checked_sub(symbol.addr).filter(|&offset| offset < symbol.size) else {
                 continue;
@@ -996,9 +1044,14 @@ pub fn find_symbols<'a>(table: &'a [u8], pcs: &[u32], found: &mut [Option<FoundS
                     name: symbol.name,
                     offset,
                     size: symbol.size,
+                    place: runs.map(|file| SourcePlace { file, line: 0 }),
                 });
             }
         }
+    }
+    // @SECURITY The runs are read once per pc, after the pass, so a table with many records of one function stays linear
+    for found in found.iter_mut().flatten() {
+        found.place = (found.place).and_then(|runs| find_source_place(text, runs.file, found.offset));
     }
 }
 
@@ -1092,6 +1145,29 @@ fn parse_symbol_line(line: &str) -> Option<SymbolLine<'_>> {
     let size = fields.next()?.parse().ok().filter(|&size: &u32| size > 0)?;
     let name = fields.next().filter(|name| is_symbol_name(name.as_bytes()))?;
     Some(SymbolLine { addr, size, name })
+}
+
+fn find_source_place<'a>(table: &'a str, runs: &str, offset: u32) -> Option<SourcePlace<'a>> {
+    let mut left = offset / INSTRUCTION_BYTES;
+    let (mut file_at, mut line) = (0, 0u32);
+    for run in runs.split(' ') {
+        let (head, moved) = run.split_at(run.find(['+', '-'])?);
+        let count = match head.split_once('@') {
+            Some((count, at)) => {
+                file_at = at.parse().ok()?;
+                count
+            }
+            None => head,
+        };
+        line = line.checked_add_signed(moved.parse().ok()?)?;
+        let count = if count.is_empty() { 1 } else { count.parse().ok()? };
+        if left < count {
+            let file = table.get(file_at..)?.lines().next()?.strip_prefix(SYM_FILE_PREFIX)?;
+            return (line > 0 && is_symbol_name(file.as_bytes())).then_some(SourcePlace { file, line });
+        }
+        left -= count;
+    }
+    None
 }
 
 #[expect(

@@ -19,15 +19,15 @@ Packed `.nak` sizes are measured from `release` builds signed with an Ed25519 ke
 | Example | Source | `.nak` Size | Guide Chapter | What it shows |
 | :--- | :--- | ---: | :--- | :--- |
 | `hello` | [`hello/src/main.rs`](hello/src/main.rs) | 1.3 KB | [1. First App](../docs/01-first-app.md) | Minimal container, static text, button, and `.bss` click counter. |
-| `counter` | [`counter/src/main.rs`](counter/src/main.rs) | 4.4 KB | [1. First App](../docs/01-first-app.md) | Stateful counter updating `App` at the top of `render()`. |
-| `responsive` | [`responsive/src/main.rs`](responsive/src/main.rs) | 25.2 KB | [2. Layout & Responsive](../docs/02-layout-and-responsive.md) | Adaptive page combining layout modes, fluid lengths, and viewport bands. |
-| `fluid` | [`fluid/src/main.rs`](fluid/src/main.rs) | 53.3 KB | [2. Layout & Responsive](../docs/02-layout-and-responsive.md) | Fluid lengths (`cq_*`) on panes resized with drag handles and nested tracks. |
+| `counter` | [`counter/src/main.rs`](counter/src/main.rs) | 4.7 KB | [1. First App](../docs/01-first-app.md) | Stateful counter updating `App` at the top of `render()`. |
+| `responsive` | [`responsive/src/main.rs`](responsive/src/main.rs) | 25.3 KB | [2. Layout & Responsive](../docs/02-layout-and-responsive.md) | Adaptive page combining layout modes, fluid lengths, and viewport bands. |
+| `fluid` | [`fluid/src/main.rs`](fluid/src/main.rs) | 52.8 KB | [2. Layout & Responsive](../docs/02-layout-and-responsive.md) | Fluid lengths (`cq_*`) on panes resized with drag handles and nested tracks. |
 | `showcase` | [`showcase/src/main.rs`](showcase/src/main.rs) | 3.7 MB | [2. Layout & Responsive](../docs/02-layout-and-responsive.md) | Every built-in widget, popups, virtual list, pixel canvas, and embedded images. |
-| `dashboard` | [`dashboard/src/main.rs`](dashboard/src/main.rs) | 26.6 KB | [2. Layout & Responsive](../docs/02-layout-and-responsive.md) | 10,000-card scrollable grid and masonry layout benchmark. |
-| `form` | [`form/src/main.rs`](form/src/main.rs) | 11.7 KB | [3. Input & State](../docs/03-input-and-state.md) | Labels, text fields with disabled, read only and wrong-value states, `TextBuffer`, choice groups, checkbox, toggle, and submit. |
-| `animation` | [`animation/src/main.rs`](animation/src/main.rs) | 6.2 KB | [3. Input & State](../docs/03-input-and-state.md) | Display-rate animation with `ui.request_redraw()` and `frame.timestamp_us()`. |
-| `clock` | [`clock/src/main.rs`](clock/src/main.rs) | 2.8 KB | [3. Input & State](../docs/03-input-and-state.md) | 1-second timer with `ui.request_wake_at()` updating the tab title even when hidden. |
-| `keys` | [`keys/src/main.rs`](keys/src/main.rs) | 14.0 KB | [3. Input & State](../docs/03-input-and-state.md) | Raw input capture (`ui.request_capture()`), held scancodes, pointer motion, and wheel. |
+| `dashboard` | [`dashboard/src/main.rs`](dashboard/src/main.rs) | 27.3 KB | [2. Layout & Responsive](../docs/02-layout-and-responsive.md) | 10,000-card scrollable grid and masonry layout benchmark. |
+| `form` | [`form/src/main.rs`](form/src/main.rs) | 36.7 KB | [3. Input & State](../docs/03-input-and-state.md) | Labels, text fields with disabled, read only and wrong-value states, `TextBuffer`, choice groups, checkbox, toggle, and submit. |
+| `animation` | [`animation/src/main.rs`](animation/src/main.rs) | 6.6 KB | [3. Input & State](../docs/03-input-and-state.md) | Display-rate animation with `ui.request_redraw()` and `frame.timestamp_us()`. |
+| `clock` | [`clock/src/main.rs`](clock/src/main.rs) | 3.5 KB | [3. Input & State](../docs/03-input-and-state.md) | 1-second timer with `ui.request_wake_at()` updating the tab title even when hidden. |
+| `keys` | [`keys/src/main.rs`](keys/src/main.rs) | 14.1 KB | [3. Input & State](../docs/03-input-and-state.md) | Raw input capture (`ui.request_capture()`), held scancodes, pointer motion, and wheel. |
 | `hello-c` | [`hello-c/hello.c`](hello-c/hello.c) | 3.1 KB | [5. C & Other Languages](../docs/05-c-and-other-languages.md) | Minimal C99 app over [`nak.h`](hello-c/nak.h) built with `zig cc`. |
 | `doom` | [`doom/`](doom) | 4.6 MB (with WAD) | [5. C & Other Languages](../docs/05-c-and-other-languages.md) | DOOM (`doomgeneric`, GPL-2.0) running inside the same `rv32im` sandbox. |
 

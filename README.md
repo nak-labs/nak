@@ -50,7 +50,7 @@ This builds `nak` and opens `about:home`. Active development happens on `main`, 
 
 ## How It Works
 
-- **Tiny, signed `.nak` apps:** Apps compile to 32-bit RISC-V (`rv32im`) binaries (~1.3 KB for `hello`, ~26 KB for a 10,000-card dashboard, tens of KB for full networked apps) signed with Ed25519 keys. The client verifies every signature before running an instruction. Any language targeting `rv32im` works (full Rust SDK and a low-level C99 header `nak.h` exist today, with more coming).
+- **Tiny, signed `.nak` apps:** Apps compile to 32-bit RISC-V (`rv32im`) binaries (~1.3 KB for `hello`, ~27 KB for a 10,000-card dashboard, tens of KB for full networked apps) signed with Ed25519 keys. The client verifies every signature before running an instruction. Any language targeting `rv32im` works (full Rust SDK and a low-level C99 header `nak.h` exist today, with more coming).
 - **Hardware MMU sandbox & fuel budget:** Each app runs inside an isolated 4 GB guard-paged memory sandbox on a single-pass `x86_64` JIT (with a pure-Rust interpreter fallback) and strict instruction limits per frame. A crashing or infinite-looping app stops cleanly with an error banner in its pane.
 - **Host-side layout, no idle work:** Apps run only when state changes (load, input, timers, network completions). Window resizes and scrolling run the native host layout solver directly, without running any guest code unless the app opts in, and an idle window does not draw any frames.
 - **Single-draw-call GPU renderer:** Text is rasterized on demand, and the entire window (tabs, split panes, F12 DevTools, and every open app) renders in 1 `vkCmdDraw` using 64-bit GPU pointers and dynamic rendering.

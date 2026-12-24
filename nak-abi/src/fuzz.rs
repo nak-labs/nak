@@ -228,6 +228,7 @@ pub fn check_envelope(data: &[u8]) {
                 find_symbols(table, &pcs, &mut found);
                 for found in found.iter().flatten() {
                     assert!(is_symbol_name(found.name.as_bytes()) && found.offset < found.size);
+                    assert!((found.place).is_none_or(|place| is_symbol_name(place.file.as_bytes()) && place.line > 0));
                 }
             }
         }

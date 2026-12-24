@@ -10,6 +10,7 @@ use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::io;
+use std::iter;
 
 use sha2::{Digest, Sha256};
 
@@ -20,8 +21,8 @@ use nak_abi::ABI_VERSION;
 use nak_abi::element::{MAX_EXT_WORDS, TEXT_INPUT_HEADER_BYTES, UiElement};
 use nak_abi::frame::{FRAME_ELEMENTS_OFFSET, FrameContext, HOST_INPUT_ALIGN, MAX_HOST_INPUT_DIVISOR};
 use nak_abi::nak_file::{
-    AssetIndexRecord, EnvelopeError, HeaderError, NakEnvelope, OS_PAGE_BYTES, SYM_HASH_BYTES, SectionLayout,
-    parse_nak_envelope, refuse_newer_abi,
+    AssetIndexRecord, EnvelopeError, HeaderError, INSTRUCTION_BYTES, NakEnvelope, OS_PAGE_BYTES, SYM_HASH_BYTES,
+    SectionLayout, parse_nak_envelope, refuse_newer_abi,
 };
 use nak_abi::queue::{MAX_SQES, Sqe};
 use nak_abi::rotation::{ChainError, LOCAL_VIEWER_KEY, PublisherIdentity, holds_local_viewer_key};
@@ -55,9 +56,10 @@ const WIDE_COPY_MIN_BYTES: usize = 4096;
 // @SECURITY Never a valid code target (far above `.text`), so only `JALR` reaches it, and a guest that jumps there
 // itself only ends its own call.
 const RETURN_SENTINEL_PC: u32 = 0xFFFF_FFFC;
-const MAX_FAULT_CALLERS: usize = 8;
+const MAX_FAULT_CALLERS: usize = 16;
+// @SECURITY Bounds the walk at a fault, since a hostile image can be one function of 16 MB
+const MAX_WALKED_FUNCTION_BYTES: u32 = 1 << 20;
 const FRAME_ALIGN: u32 = 16;
-const FRAME_RECORD_BYTES: u32 = 8;
 // A prime slice keeps the samples off the period of any guest loop
 #[cfg(target_arch = "x86_64")]
 const SAMPLE_SLICE: u32 = 16_381;
@@ -239,10 +241,11 @@ pub struct GuestFault {
     pub trap: SandboxTrap,
 }
 
-#[derive(Default)]
-pub struct FaultCallers {
-    pub pcs: Vec<u32>,
-    pub leaf_call_target: Option<u32>,
+#[derive(Copy, Clone)]
+struct CallFrame {
+    pc: u32,
+    sp: u32,
+    fp: u32,
 }
 
 /// The first trap is sticky. Every later `run_render` returns it until the shell replaces the instance.
@@ -256,7 +259,7 @@ pub struct NakInstance {
     sampler          : Sampler,
     is_jit_chosen    : bool,
     fault            : Option<GuestFault>,
-    fault_callers    : FaultCallers,
+    fault_callers    : Vec<u32>,
     has_rendered     : bool,
     host_input_bytes : u32,
 }
@@ -272,7 +275,7 @@ impl NakInstance {
             sampler: Sampler::new(),
             is_jit_chosen: true,
             fault: None,
-            fault_callers: FaultCallers::default(),
+            fault_callers: Vec::new(),
             has_rendered: false,
             host_input_bytes: 0,
         })
@@ -292,7 +295,7 @@ impl NakInstance {
         self.has_rendered
     }
 
-    pub fn fault_callers(&self) -> &FaultCallers {
+    pub fn fault_callers(&self) -> &[u32] {
         &self.fault_callers
     }
 
@@ -464,53 +467,65 @@ impl NakInstance {
         self.cpu.call(&mut self.mem, a0, fuel)
     }
 
-    // @SECURITY The registers and the stack are written by the guest, so each frame record is read through the bounds
-    // of `MmuSandbox::load` and counts only when it lies inside the stack at or above the stack pointer and the frame
-    // before it and its return address follows a call in .text
-    fn collect_fault_callers(&self, fault_pc: u32) -> FaultCallers {
+    fn collect_fault_callers(&self, fault_pc: u32) -> Vec<u32> {
         let registers = &self.cpu.registers;
-        let mut pcs = Vec::new();
-        let (mut frame, mut floor) = (registers[FP], registers[SP]);
-        while pcs.len() < MAX_FAULT_CALLERS
-            && let Some(record) = self.read_frame_record(frame, floor)
-        {
-            pcs.push(record.call_pc);
-            floor = frame;
-            frame = record.next_frame;
-        }
-        let return_pc = registers[RA];
-        let leaf_call_pc = return_pc.wrapping_sub(4);
-        let leaf_call_target = self.cpu.find_call_target(leaf_call_pc);
-        let is_leaf_call = return_pc != fault_pc
-            && leaf_call_pc != fault_pc
-            && pcs.first() != Some(&leaf_call_pc)
-            && self.cpu.is_call_at(leaf_call_pc)
-            && leaf_call_target.is_none_or(|target| target <= fault_pc);
-        if !is_leaf_call {
-            return FaultCallers {
-                pcs,
-                leaf_call_target: None,
-            };
-        }
-        pcs.insert(0, leaf_call_pc);
-        pcs.truncate(MAX_FAULT_CALLERS);
-        FaultCallers { pcs, leaf_call_target }
+        let starts = self.cpu.collect_function_starts(self.mem.layout.entry_pc);
+        let fault = CallFrame {
+            pc: fault_pc,
+            sp: registers[SP],
+            fp: registers[FP],
+        };
+        let first = self.find_caller(&starts, fault, Some(registers[RA]));
+        iter::successors(first, |&callee| self.find_caller(&starts, callee, None))
+            .take(MAX_FAULT_CALLERS)
+            .map(|caller| caller.pc)
+            .collect()
     }
 
-    fn read_frame_record(&self, frame: u32, floor: u32) -> Option<FrameRecord> {
-        let l = &self.mem.layout;
-        let record = frame.checked_sub(FRAME_RECORD_BYTES)?;
-        let is_on_stack = frame.is_multiple_of(FRAME_ALIGN)
-            && record >= floor
-            && is_inside(record, FRAME_RECORD_BYTES, l.stack_offset, l.stack_top - l.stack_offset);
-        if !is_on_stack {
-            return None;
+    // @SECURITY The registers and the stack are written by the guest, so a caller counts only when its frame lies on the
+    // stack at or above the frame before it and its return address follows a call in .text
+    fn find_caller(&self, starts: &[u32], callee: CallFrame, ra: Option<u32>) -> Option<CallFrame> {
+        let (cpu, l) = (&self.cpu, &self.mem.layout);
+        let find_start = |pc| starts[..starts.partition_point(|&start| start <= pc)].last().copied();
+        let load = |sp: u32, slot: u32| {
+            let at = sp.wrapping_sub(slot);
+            let word = self.mem.load(at).ok().filter(|_| at >= callee.sp)?;
+            Some(u32::from_le_bytes(word))
+        };
+        let start = find_start(callee.pc).filter(|start| callee.pc - start <= MAX_WALKED_FUNCTION_BYTES)?;
+        let mut stack = cpu.find_stack_frame(start, callee.pc);
+        let mut sp = if stack.is_realigned {
+            callee.fp
+        } else {
+            callee.sp.wrapping_add(stack.size)
+        };
+        // A function that made a call has `ra` inside itself, and `auipc` changes `ra` right before a call
+        let ra = ra.filter(|ra| {
+            let call_pc = ra.wrapping_sub(INSTRUCTION_BYTES);
+            let is_outside = cpu.is_call_at(call_pc) && find_start(call_pc) != Some(start);
+            match stack.ra_slot {
+                Some(_) => is_outside && !cpu.is_call_at(callee.pc),
+                None => is_outside || cpu.find_call_target(call_pc) == Some(start),
+            }
+        });
+        // An app built without unwind tables does not save `ra` in its panic handler, and the helpers of `core` that
+        // call the handler keep their frame in `fp`
+        if ra.is_none() && stack.ra_slot.is_none() {
+            sp = callee.fp;
+            (stack.ra_slot, stack.fp_slot) = (Some(4), Some(8));
         }
-        let next_frame = u32::from_le_bytes(self.mem.load(record).ok()?);
-        let call_pc = u32::from_le_bytes(self.mem.load(record + 4).ok()?).wrapping_sub(4);
-        self.cpu
-            .is_call_at(call_pc)
-            .then_some(FrameRecord { call_pc, next_frame })
+        let saved_ra = stack.ra_slot.and_then(|slot| load(sp, slot));
+        if ra.is_some() && stack.ra_slot.is_some() && saved_ra != ra {
+            (sp, stack.fp_slot) = (callee.sp, None);
+        }
+        let is_on_stack =
+            sp.is_multiple_of(FRAME_ALIGN) && sp >= callee.sp && (l.stack_offset..=l.stack_top).contains(&sp);
+        let pc = ra.or(saved_ra)?.wrapping_sub(INSTRUCTION_BYTES);
+        (is_on_stack && cpu.is_call_at(pc)).then(|| CallFrame {
+            pc,
+            sp,
+            fp: (stack.fp_slot).and_then(|slot| load(sp, slot)).unwrap_or(callee.fp),
+        })
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -522,11 +537,6 @@ impl NakInstance {
             .inspect_err(|error| eprintln!("nak: the JIT is off for this guest: {error}"))
             .ok()
     }
-}
-
-struct FrameRecord {
-    call_pc: u32,
-    next_frame: u32,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2872,96 +2882,165 @@ mod tests {
         assert_eq!(runs, Some(&1u32.to_le_bytes()[..]));
     }
 
-    // Catches a walk of the callers at a fault that follows a loop of frame records the guest wrote, takes a record from
-    // outside the stack, below the stack pointer or at a misaligned frame, counts a return address that follows a jump
-    // without a link or an illegal JALR, drops a leaf call that entered the faulting code, keeps the ra of a call that
-    // returned before the fault or that the first record repeats, or differs between the engines.
+    // Catches a walk of the callers at a fault that stops at a frame above 2 KB, at a realigned frame, at a function that
+    // only a pointer or a jump reaches or at one with variadic arguments, that takes a call which returned for a caller,
+    // that reads a return address from outside the stack, and one that differs between the engines.
     #[test]
-    fn a_forged_frame_chain_keeps_only_the_calls_that_entered_the_fault_on_both_engines() {
-        const CODE_WORDS: u32 = 26;
-        const RECORDS_BYTES: u32 = 64;
-        let header = test_header(4 * CODE_WORDS, 0, RECORDS_BYTES);
-        let l = SectionLayout::from_header(&header).unwrap();
-        let at = |index: u32| ARENA_CODE_OFFSET + 4 * index;
-        let (fault_pc, jump_pc, high_call_pc, low_call_pc, bad_jalr_pc, ret_pc) =
-            (at(20), at(21), at(22), at(23), at(24), at(25));
-        let stack = [i(ADDI, T1, SP, 0), NOP];
-        let data = li(T1, l.data_offset);
-        let frame_at_32 = i(ADDI, FP, T1, 32);
-        let without_frame = i(ADDI, FP, ZERO, 0);
-        let run = |record_return: u32, ra: u32, base: [u32; 2], frame: u32, before_fault: u32| {
-            let [record_high, record_low] = li(T0, record_return);
-            let [ra_high, ra_low] = li(RA, ra);
-            let [ret_high, ret_low] = li(T3, ret_pc);
-            let code = [
-                i(ADDI, SP, SP, -(RECORDS_BYTES as i32)),
-                record_high,
-                record_low,
-                ra_high,
-                ra_low,
-                base[0],
-                base[1],
-                frame,
-                i(ADDI, T2, T1, 64),
-                s(SW, T1, T2, 24),
-                s(SW, T1, T0, 28),
-                s(SW, T1, T2, 56),
-                s(SW, T1, T0, 60),
-                s(SW, SP, T2, -8),
-                s(SW, SP, T0, -4),
-                s(SW, SP, T2, 4),
-                s(SW, SP, T0, 8),
-                ret_high,
-                ret_low,
-                before_fault,
-                UNIMP,
-                j(ZERO, 0),
-                j(RA, 0),
-                j(RA, (ARENA_CODE_OFFSET as i32) - (low_call_pc as i32)),
-                i((JALR.0, 1), RA, ZERO, 0),
-                ret(),
-            ];
-            let payload = [code.map(u32::to_le_bytes).as_flattened(), &[0; RECORDS_BYTES as usize]].concat();
-            let image = signed_image(header, &payload);
-            let [jit, interpreter] = [false, true].map(|uses_interpreter| {
+    fn every_caller_of_a_fault_is_found_from_each_part_of_a_function_on_both_engines() {
+        const REALIGNED: usize = 5;
+        const LARGE: usize = 12;
+        const HELPER: usize = 20;
+        const FAULTING: usize = 21;
+        let at = |index: usize| ARENA_CODE_OFFSET + 4 * index as u32;
+        let call = |from: usize, to: usize| j(RA, 4 * (to as i32 - from as i32));
+        let [realigned_high, realigned_low] = li(T1, at(REALIGNED));
+        let callers = [
+            i(ADDI, SP, SP, -48),
+            s(SW, SP, RA, 44),
+            realigned_high,
+            realigned_low,
+            i(JALR, RA, T1, 0),
+            i(ADDI, SP, SP, -128),
+            s(SW, SP, RA, 124),
+            s(SW, SP, FP, 120),
+            i(ADDI, FP, SP, 128),
+            i(ANDI, SP, SP, -64),
+            call(10, LARGE),
+            ret(),
+            i(ADDI, SP, SP, -2032),
+            s(SW, SP, RA, 2028),
+            s(SW, SP, FP, 2024),
+            u(LUI, T0, 1),
+            i(ADDI, T0, T0, -16),
+            r(SUB, SP, SP, T0),
+            call(18, FAULTING),
+            ret(),
+            ret(),
+        ];
+        let [open, store_ra, load_ra, close] = [
+            i(ADDI, SP, SP, -32),
+            s(SW, SP, RA, 28),
+            i(LW, RA, SP, 28),
+            i(ADDI, SP, SP, 32),
+        ];
+        let call_helper = |index: usize| call(FAULTING + index, HELPER);
+        let [target_high, target_low] = li(T1, at(FAULTING + 5));
+        let [tail_high, tail_low] = li(T1, at(FAULTING + 7));
+        let [other_high, other_low] = li(RA, at(5));
+        let all = [at(18), at(10), at(4)];
+        let from_fp = [at(4)];
+        let rows: [(&str, &[u32], &[u32]); 14] = [
+            ("leaf", &[UNIMP], &all),
+            (
+                "saved",
+                &[
+                    open,
+                    store_ra,
+                    s(SW, SP, FP, 24),
+                    i(ADDI, FP, ZERO, 0),
+                    call_helper(4),
+                    UNIMP,
+                ],
+                &all,
+            ),
+            ("before the store", &[open, UNIMP], &all),
+            (
+                "after the pop",
+                &[open, store_ra, call_helper(2), load_ra, close, UNIMP],
+                &all,
+            ),
+            (
+                "past an early return",
+                &[open, b(BEQ, ZERO, ZERO, 12), close, ret(), UNIMP],
+                &all,
+            ),
+            ("variadic", &[open, s(SW, SP, RA, 12), call_helper(2), UNIMP], &all),
+            ("past a jump", &[open, j(ZERO, 8), ret(), UNIMP], &all),
+            (
+                "jump table",
+                &[open, target_high, target_low, i(JALR, ZERO, T1, 0), ret(), UNIMP],
+                &all,
+            ),
+            (
+                "tail call past another function",
+                &[
+                    tail_high,
+                    tail_low,
+                    i(JALR, ZERO, T1, 0),
+                    open,
+                    store_ra,
+                    close,
+                    ret(),
+                    UNIMP,
+                ],
+                &all,
+            ),
+            (
+                "variable array",
+                &[
+                    open,
+                    store_ra,
+                    s(SW, SP, FP, 24),
+                    i(ADDI, FP, SP, 32),
+                    i(ANDI, T0, RA, 0x70),
+                    r(SUB, SP, SP, T0),
+                    call_helper(6),
+                    UNIMP,
+                ],
+                &all,
+            ),
+            (
+                "after a variable array",
+                &[
+                    open,
+                    store_ra,
+                    s(SW, SP, FP, 24),
+                    i(ADDI, FP, SP, 32),
+                    r(SUB, T0, SP, RA),
+                    i(ADDI, SP, T0, 0),
+                    call_helper(6),
+                    i(ADDI, SP, FP, -32),
+                    i(LW, FP, SP, 24),
+                    UNIMP,
+                ],
+                &all,
+            ),
+            (
+                "at a call",
+                &[open, store_ra, other_high, other_low, i(JALR, RA, ZERO, 0)],
+                &all,
+            ),
+            ("without unwind tables", &[open, call_helper(1), UNIMP], &from_fp),
+            (
+                "record below sp",
+                &[
+                    open,
+                    call_helper(1),
+                    i(ADDI, FP, SP, 0),
+                    s(SW, FP, RA, -4),
+                    i(ADDI, SP, SP, 16),
+                    UNIMP,
+                ],
+                &[],
+            ),
+        ];
+        for (name, faulting, expected) in rows {
+            let code = [&callers[..], faulting].concat();
+            let image = sign_code(&code);
+            for uses_interpreter in [false, true] {
                 let mut instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
                 if uses_interpreter {
                     instance.switch_engine();
                 }
+                let fault = instance.run_render(FrameContext::default(), &[]).unwrap_err();
+                assert_eq!(fault.pc, at(code.len() - 1), "{name}");
                 assert_eq!(
-                    instance.uses_jit(),
-                    cfg!(all(target_arch = "x86_64", not(miri))) && !uses_interpreter
+                    instance.fault_callers(),
+                    expected,
+                    "{name}, interpreter {uses_interpreter}"
                 );
-                let fault = instance.run_render(FrameContext::default(), &[]);
-                assert_eq!(fault.map_err(|fault| fault.pc), Err(fault_pc));
-                let callers = instance.fault_callers();
-                (callers.pcs.clone(), callers.leaf_call_target)
-            });
-            assert_eq!(jit, interpreter);
-            interpreter
-        };
-        let (low, high, jump) = (low_call_pc + 4, high_call_pc + 4, jump_pc + 4);
-        let none = (vec![], None);
-        assert_eq!(
-            run(low, jump, stack, frame_at_32, NOP),
-            (vec![low_call_pc; 2], None),
-            "loop"
-        );
-        assert_eq!(run(low, jump, data, frame_at_32, NOP), none, "off the stack");
-        assert_eq!(run(low, jump, stack, i(ADDI, FP, SP, 0), NOP), none, "below sp");
-        assert_eq!(run(low, jump, stack, i(ADDI, FP, SP, 12), NOP), none, "misaligned");
-        assert_eq!(run(jump, jump, stack, frame_at_32, NOP), none, "jump");
-        assert_eq!(run(bad_jalr_pc + 4, jump, stack, frame_at_32, NOP), none, "JALR funct3");
-        let leaf = (vec![low_call_pc], Some(ARENA_CODE_OFFSET));
-        assert_eq!(run(low, low, stack, without_frame, NOP), leaf, "leaf");
-        assert_eq!(
-            run(low, low, stack, frame_at_32, NOP),
-            (vec![low_call_pc; 2], None),
-            "repeat"
-        );
-        assert_eq!(run(low, high, stack, without_frame, NOP), none, "callee past the fault");
-        let returned = i(JALR, RA, T3, 0);
-        assert_eq!(run(low, low, stack, without_frame, returned), none, "returned");
+            }
+        }
     }
 
     #[test]

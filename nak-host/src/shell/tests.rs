@@ -2600,7 +2600,7 @@ fn the_symbol_table_of_a_served_crash_reaches_the_banner_through_the_load_channe
     let mut buffers = FrameBuffers::new();
     let read_banner = |shell: &Shell| shell.view(0).build_banner().map(|banner| banner.text);
     let give_up = Instant::now() + LOAD_WAIT;
-    while !read_banner(&shell).is_some_and(|text| text.contains("(nak_render+0x")) {
+    while !read_banner(&shell).is_some_and(|text| text.contains("(nak_render at hang/src/main.rs:")) {
         assert!(Instant::now() < give_up, "{:?}", read_banner(&shell));
         shell.apply_loads(1280, 800);
         buffers.draw(&mut shell);
@@ -2636,7 +2636,7 @@ fn the_symbol_table_comes_with_the_load_under_on_load_and_with_the_fault_under_o
     fs::remove_file(&table_path).unwrap();
     buffers.draw(&mut before_fault);
     let banner = read_banner(&before_fault);
-    assert!(banner.contains("(nak_render+0x"), "{banner}");
+    assert!(banner.contains("(nak_render at hang/src/main.rs:"), "{banner}");
 
     fs::write(&table_path, &table).unwrap();
     let mut after_fault = open(true);
@@ -2644,10 +2644,10 @@ fn the_symbol_table_comes_with_the_load_under_on_load_and_with_the_fault_under_o
     assert!(!loads.apply_next_load(&mut after_fault));
     buffers.draw(&mut after_fault);
     let banner = read_banner(&after_fault);
-    assert!(banner.contains("pc 0x") && !banner.contains("+0x"), "{banner}");
+    assert!(banner.contains("pc 0x") && !banner.contains("nak_render"), "{banner}");
     assert!(loads.apply_next_load(&mut after_fault));
     let banner = read_banner(&after_fault);
-    assert!(banner.contains("(nak_render+0x"), "{banner}");
+    assert!(banner.contains("(nak_render at hang/src/main.rs:"), "{banner}");
 
     let mut on_fault = open(false);
     let loads = HeldLoads::take_from(&mut on_fault);

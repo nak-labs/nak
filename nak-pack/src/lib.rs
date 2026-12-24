@@ -14,6 +14,7 @@ pub mod includes;
 pub mod one_file;
 pub mod pages;
 pub mod site;
+mod source_lines;
 pub mod viewer;
 
 use std::ffi::CStr;
@@ -52,6 +53,7 @@ use nak_abi::update::{
 use nak_abi::{ABI_VERSION, MIN_ABI_VERSION};
 
 use crate::asset_index::{AssetIndex, AssetIndexError};
+use crate::source_lines::SourceLines;
 use crate::viewer::read_viewer_image;
 
 const GUEST_TARGET: &str = "riscv32im-unknown-none-elf";
@@ -357,7 +359,7 @@ pub fn pack_with_options(elf: &[u8], seed: &[u8; 32], options: PackOptions<'_>) 
         _ => guest.manifest.app_id,
     };
     let header = build_header(&guest, signing_key.verifying_key().to_bytes(), app_id)?;
-    let symbol_table = format_symbol_table(&guest.symbols)?;
+    let symbol_table = format_symbol_table(&guest.symbols, guest.source_lines.as_ref())?;
     let options = PackOptions {
         title: options.title.or(title),
         description: options.description.or(description),
@@ -680,14 +682,15 @@ struct Symbol {
 
 #[rustfmt::skip]
 struct GuestElf<'a> {
-    entry       : u32,
-    text        : Section<'a>,
-    rodata      : Option<Section<'a>>,
-    data        : Option<Section<'a>>,
-    bss         : Option<Section<'a>>,
-    abi_version : u16,
-    manifest    : NakManifestSection,
-    symbols     : Vec<Symbol>,
+    entry        : u32,
+    text         : Section<'a>,
+    rodata       : Option<Section<'a>>,
+    data         : Option<Section<'a>>,
+    bss          : Option<Section<'a>>,
+    abi_version  : u16,
+    manifest     : NakManifestSection,
+    symbols      : Vec<Symbol>,
+    source_lines : Option<SourceLines<'a>>,
 }
 
 fn parse_elf32(elf: &[u8]) -> Result<GuestElf<'_>, PackError> {
@@ -721,9 +724,9 @@ fn parse_elf32(elf: &[u8]) -> Result<GuestElf<'_>, PackError> {
         .and_then(|h| read_section(elf, h))?
         .bytes;
     // A guest built for a newer ABI may break any later check, so its version is read before them
-    let manifest_header =
-        (headers.iter()).find(|h| read_name(names, h.sh_name, "string table").is_ok_and(|n| n == b".nak_manifest"));
-    let abi_version = match manifest_header {
+    let find_header =
+        |name: &[u8]| (headers.iter()).find(|h| read_name(names, h.sh_name, "string table").is_ok_and(|n| n == name));
+    let abi_version = match find_header(b".nak_manifest") {
         Some(h) => Some(parse_manifest_abi(read_section(elf, h)?.bytes)?),
         None => None,
     };
@@ -780,6 +783,7 @@ fn parse_elf32(elf: &[u8]) -> Result<GuestElf<'_>, PackError> {
     if entry & 3 != 0 || entry < text.addr || u64::from(entry) >= u64::from(text.addr) + u64::from(text.size) {
         return Err(PackError::InvalidEntry(entry));
     }
+    let source_lines = SourceLines::read(text, |name| read_section(elf, find_header(name)?).ok());
     Ok(GuestElf {
         entry,
         text,
@@ -789,6 +793,7 @@ fn parse_elf32(elf: &[u8]) -> Result<GuestElf<'_>, PackError> {
         abi_version,
         manifest: bytemuck::pod_read_unaligned(manifest.bytes),
         symbols,
+        source_lines,
     })
 }
 
@@ -856,14 +861,18 @@ fn build_image(header: &NakHeader, guest: &GuestElf<'_>) -> Vec<u8> {
     image
 }
 
-fn format_symbol_table(symbols: &[Symbol]) -> Result<Option<String>, PackError> {
+fn format_symbol_table(symbols: &[Symbol], lines: Option<&SourceLines<'_>>) -> Result<Option<String>, PackError> {
     if symbols.is_empty() {
         return Ok(None);
     }
-    let mut text = String::new();
+    let (mut files, mut functions) = (String::new(), String::new());
     for s in symbols {
-        let _ = writeln!(text, "{:08x} {} {}", s.addr, s.size, s.name);
+        let _ = writeln!(functions, "{:08x} {} {}", s.addr, s.size, s.name);
+        if let Some(lines) = lines {
+            lines.write_line_record(&mut files, &mut functions, s.addr, s.size);
+        }
     }
+    let text = files + &functions;
     if text.len() as u64 > MAX_SYM_BYTES {
         return Err(PackError::SymbolTableTooLarge {
             size: text.len(),
@@ -1539,7 +1548,7 @@ mod tests {
             name: name.clone(),
         });
         assert!(matches!(
-            format_symbol_table(&symbols),
+            format_symbol_table(&symbols, None),
             Err(PackError::SymbolTableTooLarge {
                 limit: MAX_SYM_BYTES,
                 ..

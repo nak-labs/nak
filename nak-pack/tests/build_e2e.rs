@@ -15,7 +15,7 @@ use std::{env, fs};
 
 use sha2::{Digest, Sha256};
 
-use nak_abi::nak_file::{NakHeader, calculate_app_id, parse_nak_envelope};
+use nak_abi::nak_file::{NakHeader, calculate_app_id, find_symbols, parse_nak_envelope};
 use nak_pack::asset_index::{AssetEntry, AssetIndex};
 
 const NAK_PACK: &str = env!("CARGO_BIN_EXE_nak-pack");
@@ -26,6 +26,24 @@ const INLINE_FLAGS: &str =
 const CONFIG_HEAD: &str =
     "[build]\ntarget = \"riscv32im-unknown-none-elf\"\n\n[target.riscv32im-unknown-none-elf]\nrustflags = [\n";
 const CONFIG_TAIL: &str = "\n]\n";
+const TWO_PANICS: &str = "#![no_std]
+#![no_main]
+use core::hint::black_box;
+use nak_sdk::{Frame, Ui, nak_main};
+
+fn render(_: &Frame, _: &mut Ui) {
+    take_two();
+}
+
+#[inline(never)]
+fn take_two() {
+    let [first, second]: [Option<u32>; 2] = black_box([Some(1), None]);
+    black_box(first.unwrap());
+    black_box(second.unwrap());
+}
+
+nak_main!(render, title = \"Panics\");
+";
 const PICTURES: [(&str, &str, [u16; 2]); 3] = [
     ("pattern.png", "pattern.png", [6, 4]),
     ("pattern.jpg", "photos/pattern.jpg", [6, 4]),
@@ -106,6 +124,31 @@ fn build_without_the_link_script_names_the_config_line_and_builds_once_it_is_add
     write_config(&app, true);
     assert_success(&run_nak_pack(&app, &["build", "--key", key, "--", "--offline"]));
     assert!(app.join("my-app.nak").is_file());
+}
+
+// Catches a wrong line for two panics that LLVM merged into one call, in an app without the settings of the template.
+#[test]
+fn a_panic_call_that_stands_for_two_lines_gets_only_the_name_of_its_function() {
+    let root = TempFolder::new("merged-panics");
+    let app = root.0.join("app");
+    write_app(&app, &[("src/main.rs", TWO_PANICS.to_owned())], true);
+    let key_path = root.0.join("my.key");
+    write_key(&key_path);
+    let key = key_path.to_str().unwrap();
+    assert_success(&run_nak_pack(&app, &["build", "--key", key, "--", "--offline"]));
+    let table = fs::read_to_string(app.join("my-app.sym")).unwrap();
+    let function = table.lines().find(|line| line.ends_with(" my_app::take_two")).unwrap();
+    let (addr, size) = function.split_once(' ').unwrap();
+    let addr = u32::from_str_radix(addr, 16).unwrap();
+    let size: u32 = size.split_once(' ').unwrap().0.parse().unwrap();
+    let pcs: Vec<u32> = (addr..addr + size).step_by(4).collect();
+    let mut found = vec![None; pcs.len()];
+    find_symbols(table.as_bytes(), &pcs, &mut found);
+    let places: Vec<_> = found.iter().map(|found| found.unwrap().place).collect();
+    assert_eq!(places.iter().filter(|place| place.is_none()).count(), 1, "{table}");
+    for line in [12, 13, 14] {
+        assert!(places.iter().flatten().any(|place| place.line == line), "{table}");
+    }
 }
 
 #[test]

@@ -36,12 +36,12 @@ use crate::pipeline::{build_guests, filter_primitives, read_guest_elf};
 use crate::renderer::MAX_KEPT_BYTES;
 use crate::sandbox::MAX_FRAME_INSTRUCTIONS;
 use crate::sandbox::test_support::{
-    DATA_PICTURE, JALR, RA, RODATA_PICTURE, T0, TEST_KEY, UNIMP, add_sym_hash, build_blinking_picture_frame_image,
-    build_ext_frame_image, build_false_viewport_frame_image, build_holding_frame_image, build_overlapping_frame_image,
-    build_panic_image, build_panic_lines_image, build_picture_frame_image, build_ranged_frame_image, build_request,
+    DATA_PICTURE, RODATA_PICTURE, TEST_KEY, add_sym_hash, build_blinking_picture_frame_image, build_ext_frame_image,
+    build_false_viewport_frame_image, build_holding_frame_image, build_overlapping_frame_image, build_panic_image,
+    build_panic_lines_image, build_picture_frame_image, build_ranged_frame_image, build_request,
     build_requesting_frame_image, build_rescaling_frame_image, build_rotated_key, build_static_frame_image,
     build_stepping_requesting_frame_image, build_timed_redraw_image, build_waking_frame_image, counted_loop_image,
-    counted_output_loop_image, i, j, li, resign_with, rotate_image, set_heap_size, sign_code,
+    counted_output_loop_image, resign_with, rotate_image, set_heap_size,
 };
 use crate::scroll::{ScrollOffset, Scrollbar, TOP_FRAGMENT_ID, VERTICAL, calculate_glide_start};
 use bytemuck::Pod;
@@ -2857,45 +2857,6 @@ fn a_fetched_symbol_table_names_the_fault_only_when_it_is_of_the_build_of_the_im
     for (label, banner) in [("on fault", on_fault(OTHER_BUILD)), ("on load", on_load(OTHER_BUILD))] {
         assert!(banner.contains("pc 0x") && !banner.contains("+0x"), "{label}: {banner}");
     }
-}
-
-// Catches a Console or banner that lists as a caller a call the faulting function made into another function and that
-// returned before the fault, and a call into the start of the faulting function or through a register that it drops.
-#[test]
-fn a_leaf_call_counts_as_a_caller_only_when_it_entered_the_function_of_the_fault() {
-    const TABLE: &str = "00010000 32 nak_render\n";
-    let at = |index: u32| ARENA_CODE_OFFSET + 4 * index;
-    let publisher = PublisherIdentity::unrotated(nak_pack::derive_pubkey(&TEST_KEY));
-    let (net, _sent) = build_recording_client();
-    let crash = |leaf_call_pc: u32| {
-        let [ra_high, ra_low] = li(RA, leaf_call_pc + 4);
-        let [target_high, target_low] = li(T0, at(2));
-        let code = [
-            ra_high,
-            ra_low,
-            target_high,
-            target_low,
-            UNIMP,
-            j(RA, (at(0) as i32) - (at(5) as i32)),
-            j(RA, (at(2) as i32) - (at(6) as i32)),
-            i(JALR, RA, T0, 0),
-        ];
-        let image = add_sym_hash(sign_code(&code), TABLE.as_bytes());
-        let mut pins = build_memory_pins();
-        let mut view = View::open_remote(parse_public_remote(), &net, &mut pins);
-        let fetched = build_fetched_image(image, publisher, "app");
-        view.complete_load(Ok(Fetched::App(fetched)), &mut pins, false);
-        view.render(FrameContext::default(), &mut FrameTimings::default());
-        view.request_fault_symbol(&net, &mut pins);
-        view.finish_symbol_table(Some(TABLE.as_bytes().to_vec()));
-        let lines = view.console().lines().iter().map(|line| line.text.clone());
-        lines
-            .filter(|line| line.starts_with("Called from "))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(crash(at(5)), ["Called from 0x00010014 (nak_render+0x14)"]);
-    assert!(crash(at(6)).is_empty());
-    assert_eq!(crash(at(7)), ["Called from 0x0001001c (nak_render+0x1c)"]);
 }
 
 // Catches a banner of a fault in the runtime that looks past an unnamed caller and names a deeper frame of the app,

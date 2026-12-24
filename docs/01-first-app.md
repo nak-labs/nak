@@ -13,7 +13,36 @@ cargo run --release -p nak-pack -- keygen dev.key
 
 ## Minimal App
 
-Copy `guests/hello` to `guests/<name>`, set `name = "<name>"` in its `Cargo.toml` (the package name feeds the manifest `app_id`), and add `"<name>"` to `members` in `guests/Cargo.toml`. For a standalone crate outside `guests/`, add `nak-sdk = "0.1"` (or a `path` dependency inside a local checkout) and a `.cargo/config.toml` setting `target = "riscv32im-unknown-none-elf"`, `-C link-arg=-Tlink.x`, `-C llvm-args=-max-store-memset=16`, and `-C llvm-args=-max-store-memcpy=16` (see [`guests/.cargo/config.toml`](../guests/.cargo/config.toml)).
+Copy `guests/hello` to `guests/<name>`, set `name = "<name>"` in its `Cargo.toml` (the package name feeds the manifest `app_id`), and add `"<name>"` to `members` in `guests/Cargo.toml`. For a standalone crate outside `guests/`, start from [`nak-template-rust`](https://github.com/nak-labs/nak-template-rust), or add `nak-sdk = "0.2"` (or a `path` dependency inside a local checkout) with the two files below.
+
+`.cargo/config.toml`, where the four settings after `link.x` keep the line and the callers of every crash:
+
+```toml
+[build]
+target = "riscv32im-unknown-none-elf"
+
+[target.riscv32im-unknown-none-elf]
+rustflags = [
+    "-C", "link-arg=-Tlink.x",
+    "-C", "force-unwind-tables=yes",
+    "-C", "llvm-args=-enable-tail-merge=false",
+    "-C", "llvm-args=-tail-dup-placement=false",
+    "-C", "llvm-args=-enable-machine-outliner=never",
+    "-C", "llvm-args=-max-store-memset=16",
+    "-C", "llvm-args=-max-store-memcpy=16",
+]
+```
+
+The release profile in `Cargo.toml`:
+
+```toml
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = "line-tables-only"
+```
 
 ```rust
 #![no_std]
@@ -56,7 +85,7 @@ cargo run --release -p nak-pack -- build guests/<name> --key dev.key --out <name
 cargo run --release -p nak-host -- <name>.nak
 ```
 
-`nak-pack build` runs `cargo build --release --target riscv32im-unknown-none-elf`, signs the ELF into `<name>.nak`, and writes a matching `<name>.sym` symbol table next to it.
+`nak-pack build` runs `cargo build --release --target riscv32im-unknown-none-elf`, signs the ELF into `<name>.nak`, and writes a matching `<name>.sym` next to it with the functions and source lines of the app. The line it prints ends in `with line numbers`, or in `without line numbers` when the `debug` setting is missing.
 
 ## Mental Model: `frame`, `ui`, and `App`
 
@@ -86,7 +115,8 @@ Two practical rules follow from this layout:
 
 - **DevTools (`F12`):** inspect live Frame Arena usage, configured heap size, per-frame instruction counts (`Performance` and `Memory`), layout boxes (`Elements`), network requests (`Network`), and logs (`Console`).
 - **Logging:** call `nak_sdk::log::info` / `warn` / `error` (a `&str` or a tuple such as `("loaded ", count)`, without pulling `core::fmt`) or the `nak_sdk::info!` / `warn!` / `error!` macros. Pass `nak --log-stderr app.nak` to mirror `Console` lines to stderr.
-- **Crash symbols:** keep `<name>.sym` beside `<name>.nak` so the Host resolves function names on the crash banner. Run `nak-pack verify <name>.nak` to check the signature and `.sym` hash, or `nak-pack symbolize <name>.nak <pc>` against a private `.sym`.
+- **Crashes:** a panic, a bad pointer, and an endless loop stop the app with a banner that names the function, file, and line, such as `crash::unwrap_missing_value at crash/src/main.rs:40`. The `Console` lists every caller. When the crash happens inside `nak-sdk` or `nak-ui`, the banner names the line of your app that called it.
+- **Crash symbols:** the names and lines come from `<name>.sym` beside `<name>.nak`, on disk or on the server. Its paths start at the crate folder (`my-app/src/main.rs`), without the folders above it. To keep function names and lines private, publish only the `.nak`, and run `nak-pack symbolize <name>.nak <pc>` with the addresses of a crash banner to print functions, files, and lines. `nak-pack verify <name>.nak` checks the signature and the `.sym` hash.
 
 ## Guest Limits
 

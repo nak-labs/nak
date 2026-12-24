@@ -2,6 +2,7 @@
 
 ### Added
 
+- **File and line of a crash** in the crash banner, the `Console`, and `nak-pack symbolize` for a panic, a bad pointer, or an endless loop, with every caller listed and the line of the app named when the crash happens inside the SDK. `nak-pack build` writes them into the `.sym`. Existing apps need the settings of [Your First App](docs/01-first-app.md) in `.cargo/config.toml` and `Cargo.toml`, which change the size of most `.nak` files by less than 2%
 - **Find in page** (`Ctrl+F`, or `Ctrl+Shift+F`, with `F3`/`Ctrl+G` and `Alt+C` for `Match case`) in every page and app, ignoring accents and capitals, matching across bold runs and links, and keeping the active match selected after `Esc`
 - **Restart** button on `about:updates` after an update, which starts the new version with the same options and closes the tabs of that window
 - **Theme for apps** in `about:settings` (off by default) to recolor apps with a chosen theme while keeping text readable and pictures unchanged, plus **Keep the colors of this app** in an app's right-click menu

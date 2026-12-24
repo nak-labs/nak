@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use nak_abi::nak_file::{FoundSymbol, MAX_SYM_BYTES, SYM_FILE_SUFFIX, SYM_HASH_BYTES, find_symbols};
 
 const MAX_SHOWN_NAME_BYTES: usize = 256;
+const MAX_SHOWN_PLACE_BYTES: usize = 256;
 const CUT_NAME_MARK: &str = "...";
 const RUNTIME_NAMES: [&str; 6] = ["rust_begin_unwind", "memcpy", "memmove", "memset", "memcmp", "bcmp"];
 const RUNTIME_PREFIXES: [&str; 4] = ["core::", "alloc::", "compiler_builtins::", "__rustc::"];
@@ -28,21 +29,13 @@ pub struct FaultLookup {
 }
 
 pub struct FrameSymbol {
-    name: String,
-    offset: u32,
+    text: String,
+    is_runtime: bool,
 }
 
 impl FrameSymbol {
-    pub fn offset(&self) -> u32 {
-        self.offset
-    }
-
     pub fn is_runtime(&self) -> bool {
-        let name = self.name.strip_prefix('<');
-        let unwrapped = name.unwrap_or(&self.name);
-        RUNTIME_NAMES.contains(&unwrapped)
-            || RUNTIME_PREFIXES.iter().any(|prefix| unwrapped.starts_with(prefix))
-            || name.is_some_and(is_primitive_impl)
+        self.is_runtime
     }
 }
 
@@ -52,16 +45,23 @@ impl From<FoundSymbol<'_>> for FrameSymbol {
             Some(shown) if shown.len() < found.name.len() => format!("{shown}{CUT_NAME_MARK}"),
             _ => found.name.to_owned(),
         };
-        Self {
-            name,
-            offset: found.offset,
-        }
+        let text = match found.place.map(|place| place.to_string()) {
+            Some(place) if place.len() > MAX_SHOWN_PLACE_BYTES => {
+                let shown = &place[place.len() - MAX_SHOWN_PLACE_BYTES..];
+                format!("{name} at {CUT_NAME_MARK}{shown}")
+            }
+            Some(place) => format!("{name} at {place}"),
+            None => format!("{name}+0x{:x}", found.offset),
+        };
+        // rustc puts app code inside a generic function of `core` or of the SDK, so the place counts before the name
+        let is_runtime = (found.place).map_or_else(|| is_runtime_function(found.name), |place| place.is_in_nak());
+        Self { text, is_runtime }
     }
 }
 
 impl fmt::Display for FrameSymbol {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}+0x{:x}", self.name, self.offset)
+        f.write_str(&self.text)
     }
 }
 
@@ -78,7 +78,7 @@ pub fn read_fault_symbols(nak_path: &Path, lookup: &FaultLookup) -> Vec<Option<F
 }
 
 // @SECURITY The table may come from any server, so it reaches the banner only when it stays within MAX_SYM_BYTES and
-// its SHA-256 equals the hash of the signed image, and each name it gives is cut at MAX_SHOWN_NAME_BYTES
+// its SHA-256 equals the hash of the signed image, and each name and place it gives is cut to its limit
 pub fn find_fault_symbols(table: &[u8], lookup: &FaultLookup) -> Vec<Option<FrameSymbol>> {
     let is_of_build = table.len() as u64 <= MAX_SYM_BYTES
         && (lookup.sym_hash).is_some_and(|sym_hash| Sha256::digest(table)[..] == sym_hash[..]);
@@ -88,6 +88,14 @@ pub fn find_fault_symbols(table: &[u8], lookup: &FaultLookup) -> Vec<Option<Fram
     let mut found = vec![None; lookup.pcs.len()];
     find_symbols(table, &lookup.pcs, &mut found);
     found.into_iter().map(|found| found.map(FrameSymbol::from)).collect()
+}
+
+fn is_runtime_function(name: &str) -> bool {
+    let impl_name = name.strip_prefix('<');
+    let unwrapped = impl_name.unwrap_or(name);
+    RUNTIME_NAMES.contains(&unwrapped)
+        || RUNTIME_PREFIXES.iter().any(|prefix| unwrapped.starts_with(prefix))
+        || impl_name.is_some_and(is_primitive_impl)
 }
 
 fn is_primitive_impl(name: &str) -> bool {
@@ -127,27 +135,22 @@ mod tests {
         assert!(format_names(&renamed, &lookup_of(table)).is_empty());
 
         let long_name = "n".repeat(MAX_SHOWN_NAME_BYTES + 1);
-        let long_table = format!("00001000 64 {long_name}\n");
+        let long_path = "p".repeat(MAX_SHOWN_PLACE_BYTES);
+        let long_table = format!("file {long_path}\n00001000 64 {long_name}\nline 16+7\n");
         assert_eq!(
             format_names(&long_table, &lookup_of(&long_table)),
             [Some(format!(
-                "{}{CUT_NAME_MARK}+0x10",
-                &long_name[..MAX_SHOWN_NAME_BYTES]
+                "{}{CUT_NAME_MARK} at {CUT_NAME_MARK}{}:7",
+                &long_name[1..],
+                &long_path[2..]
             ))]
         );
     }
 
-    // Catches a banner that names a function of the Rust runtime as the caller of a fault, or that looks past a
+    // Catches a banner that names a function of the Rust runtime or of the SDK as the caller of a fault, or that looks past a
     // function of the app that a demangled name puts behind a `<`.
     #[test]
-    fn the_runtime_is_core_alloc_the_builtins_and_their_methods_on_primitives() {
-        let is_runtime = |name: &str| {
-            FrameSymbol {
-                name: name.to_owned(),
-                offset: 0,
-            }
-            .is_runtime()
-        };
+    fn the_runtime_is_core_alloc_the_builtins_their_methods_on_primitives_and_the_lines_of_the_sdk() {
         let runtime = [
             "__rustc::rust_begin_unwind",
             "rust_begin_unwind",
@@ -164,19 +167,32 @@ mod tests {
             "<u32 as core::fmt::Display>::fmt",
         ];
         for name in runtime {
-            assert!(is_runtime(name), "{name}");
+            assert!(is_runtime_function(name), "{name}");
         }
         let app = [
             "crash::unwrap_missing_value",
             "nak_render",
             "<crash::Foo as core::fmt::Display>::fmt",
-            "<nak_sdk::ArenaWriter as core::fmt::Write>::write_str",
             "<studio::TextSlot<80>>::set",
             "<u32 as crash::Widget>::draw",
             "<[u8] as crash::Widget>::draw",
         ];
         for name in app {
-            assert!(!is_runtime(name), "{name}");
+            assert!(!is_runtime_function(name), "{name}");
+        }
+        let places = [
+            ("nak-sdk/src/lib.rs", true),
+            ("nak-ui-0.2.0/src/lib.rs", true),
+            ("my-app/src/nak.h", true),
+            ("crash/src/main.rs", false),
+            ("nak-sdk-demo/src/main.rs", false),
+        ];
+        for (file, is_runtime) in places {
+            let table = format!("file {file}\n00001010 4 core::array::from_fn::<crash::nak_render>\nline +1\n");
+            let mut found = [None];
+            find_symbols(table.as_bytes(), &[PC], &mut found);
+            let symbol = found[0].map(FrameSymbol::from);
+            assert_eq!(symbol.map(|symbol| symbol.is_runtime()), Some(is_runtime), "{file}");
         }
     }
 }

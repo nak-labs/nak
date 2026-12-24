@@ -27,7 +27,8 @@ use sha2::{Digest, Sha256};
 use nak_abi::delegation::{DelegationSan, MAX_DELEGATION_SANS, NO_EXPIRATION_SECS, validate_dns_name};
 use nak_abi::nak_file::{
     BUILD_ID_BYTES, MAX_ASSET_INDEX_BYTES, MAX_DESCRIPTION_BYTES, MAX_SYM_BYTES, MAX_TITLE_BYTES, MetadataTextError,
-    NAK_FILE_SUFFIX, NakEnvelope, SYM_FILE_SUFFIX, find_symbols, validate_metadata_str,
+    NAK_FILE_SUFFIX, NakEnvelope, SYM_FILE_PREFIX, SYM_FILE_SUFFIX, SYM_LINE_PREFIX, find_symbols,
+    validate_metadata_str,
 };
 use nak_abi::rotation::{has_chain_key, holds_local_viewer_key};
 use nak_abi::update::{
@@ -301,9 +302,15 @@ fn write_symbol_table(packed: &Packed, out_path: &Path) -> Result<String, String
         ));
     };
     fs::write(&sym_path, table).map_err(|e| format!("cannot write {}: {e}", sym_path.display()))?;
+    let is_function = |line: &&str| !line.starts_with(SYM_FILE_PREFIX) && !line.starts_with(SYM_LINE_PREFIX);
+    let lines = if table.starts_with(SYM_FILE_PREFIX) {
+        "with"
+    } else {
+        "without"
+    };
     let header = packed.header().unwrap_or_else(bytemuck::Zeroable::zeroed);
     Ok(format!(
-        "wrote {} ({} bytes: code {}, rodata {}, data {}, bss {}) and {} ({} symbols)",
+        "wrote {} ({} bytes: code {}, rodata {}, data {}, bss {}) and {} ({} symbols {lines} line numbers)",
         out_path.display(),
         packed.image.len(),
         header.code_size,
@@ -311,7 +318,7 @@ fn write_symbol_table(packed: &Packed, out_path: &Path) -> Result<String, String
         header.data_size,
         header.bss_size,
         sym_path.display(),
-        table.lines().count()
+        table.lines().filter(is_function).count()
     ))
 }
 
@@ -549,7 +556,10 @@ fn symbolize(nak_path: &Path, pcs: &[u32], build: Option<&str>, sym_path: Option
     find_symbols(&table, pcs, &mut found);
     let lines = pcs.iter().zip(found).map(|(&pc, found)| {
         let found = found.ok_or_else(|| format!("pc 0x{pc:08x} is outside the functions of {}", sym_path.display()))?;
-        Ok(format!("{}+0x{:x}", found.name, found.offset))
+        Ok(match found.place {
+            Some(place) => format!("{} at {place}", found.name),
+            None => format!("{}+0x{:x}", found.name, found.offset),
+        })
     });
     Ok(lines.collect::<Result<Vec<_>, String>>()?.join("\n"))
 }
@@ -1420,7 +1430,7 @@ fn format_help(has_colors: bool) -> String {
     );
     let _ = writeln!(
         help,
-        "  {}              Print the function and offset of each <pc> from the .sym of <nak>, one line each",
+        "  {}              Print the function, file, and line (or offset) of each <pc> from the .sym of <nak>, one line each",
         name("symbolize")
     );
     let _ = writeln!(
@@ -1672,7 +1682,7 @@ mod tests {
     const RT_VERSION: u32 = 16;
     const RT_RCDATA: u32 = 10;
     const PUBLISHER_KEY: [u8; 32] = [0x15; 32];
-    const SYMBOL_TABLE: &str = "00010000 4 nak_render\n";
+    const SYMBOL_TABLE: &str = "file app/src/main.rs\n00010000 8 nak_render\nline +7\n";
     const RFC_8032_TEST_1_SECRET: [u8; 32] = [
         0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4, 0x44, 0x49,
         0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
@@ -2042,7 +2052,7 @@ mod tests {
         };
         let line = write_packed(&with_symbols, &nak.0, None).unwrap();
         assert!(
-            line.ends_with(&format!("and {} (1 symbols)", sym.0.display())),
+            line.ends_with(&format!("and {} (1 symbols with line numbers)", sym.0.display())),
             "{line}"
         );
         assert_eq!(fs::read_to_string(&sym.0).unwrap(), SYMBOL_TABLE);
@@ -2181,10 +2191,10 @@ mod tests {
         fs::write(&sym.0, SYMBOL_TABLE).unwrap();
         let header: NakHeader = bytemuck::pod_read_unaligned(&image[..size_of::<NakHeader>()]);
         let build_id = format_build_id(&header);
-        let pc = ARENA_CODE_OFFSET + 2;
+        let pc = ARENA_CODE_OFFSET + 4;
         assert_eq!(
             symbolize(&nak.0, &[pc, ARENA_CODE_OFFSET], Some(&build_id), None).as_deref(),
-            Ok("nak_render+0x2\nnak_render+0x0")
+            Ok("nak_render+0x4\nnak_render at app/src/main.rs:7")
         );
         let other_id = format!("{:08x}", u32::from_str_radix(&build_id, 16).unwrap() ^ 1);
         assert_eq!(
@@ -2214,7 +2224,7 @@ mod tests {
         fs::write(&kept.0, SYMBOL_TABLE).unwrap();
         assert_eq!(
             symbolize(&nak.0, &[pc], None, Some(&kept.0)).as_deref(),
-            Ok("nak_render+0x2")
+            Ok("nak_render+0x4")
         );
         let absent = TempFile::new("absent-symbolize.sym");
         let named_missing = symbolize(&nak.0, &[pc], None, Some(&absent.0)).unwrap_err();

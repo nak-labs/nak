@@ -8,7 +8,7 @@ KEY ?= hello-c.key
 NAME = hello-c
 SOURCE = hello.c
 
-CFLAGS = -std=c99 -O2 -Wall -Wextra -ffreestanding -fno-stack-protector -ffunction-sections -fdata-sections -mno-relax
+CFLAGS = -std=c99 -O2 -g1 -funwind-tables -Wall -Wextra -ffreestanding -fno-stack-protector -ffunction-sections -fdata-sections -mno-relax
 LDFLAGS = -Wl,-T,$(LINK_SCRIPT) -Wl,--entry=nak_render -Wl,--gc-sections
 
 ifeq ($(TOOLCHAIN),zig)

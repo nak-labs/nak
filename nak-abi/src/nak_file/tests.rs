@@ -88,6 +88,49 @@ fn only_a_printable_name_of_the_innermost_function_over_each_pc_is_found() {
 }
 
 #[test]
+fn a_place_comes_from_the_line_record_of_its_function_and_a_broken_record_leaves_only_the_name() {
+    const FILES: &str = "file app/src/main.rs\nfile app/src/list.rs\nfile bad\u{202e}path\n";
+    let find = |record: &str, pc: u32| {
+        let table = format!("{FILES}00001000 64 outer\n{record}\n00001040 8 next\nline +7\n");
+        let mut found = [None];
+        find_symbols(table.as_bytes(), &[pc], &mut found);
+        found[0].and_then(|found| found.place.map(|place| (place.file.to_owned(), place.line)))
+    };
+    let record = "line 2+10 -3 3@21+20 @0-27 9+28";
+    let rows = [
+        (0x1004, Some(("app/src/main.rs", 10))),
+        (0x1008, Some(("app/src/main.rs", 7))),
+        (0x1014, Some(("app/src/list.rs", 27))),
+        (0x1018, None),
+        (0x101C, Some(("app/src/main.rs", 28))),
+        (0x1040, Some(("app/src/main.rs", 7))),
+        (0x1044, None),
+    ];
+    for (pc, place) in rows {
+        assert_eq!(
+            find(record, pc),
+            place.map(|(file, line)| (file.to_owned(), line)),
+            "0x{pc:x}"
+        );
+    }
+    let broken = [
+        "line ",
+        "line 1@+5",
+        "line 1@999+5",
+        "line 1@3+5",
+        "line 1@42+5",
+        "line 1-5",
+        "line 1+0",
+        "line 0+2147483647 0+2147483647 1+2",
+        "line 4294967296+1",
+        "garbage\nline 1+5",
+    ];
+    for record in broken {
+        assert_eq!(find(record, 0x1000), None, "{record}");
+    }
+}
+
+#[test]
 fn a_short_file_without_the_magic_is_no_image_and_one_with_it_is_cut_short() {
     let mut short_image = NAK_MAGIC.to_vec();
     short_image.extend_from_slice(b"rest");

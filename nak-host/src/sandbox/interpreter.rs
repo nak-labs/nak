@@ -6,9 +6,10 @@
 #![forbid(unsafe_code)]
 
 use core::hint::cold_path;
+use std::collections::HashMap;
 
 use super::{GuestFault, MmuSandbox, RETURN_SENTINEL_PC, SandboxTrap, VerifiedNak};
-use nak_abi::nak_file::ARENA_CODE_OFFSET;
+use nak_abi::nak_file::{ARENA_CODE_OFFSET, INSTRUCTION_BYTES};
 
 pub(crate) const RA: usize = 1;
 pub(super) const SP: usize = 2;
@@ -39,6 +40,16 @@ pub(super) struct Cpu {
     pub(super) code      : Box<[u32]>,
     code_len  : u32,
     code_mask : usize,
+}
+
+/// The bytes a function took from the stack, and how far below the `sp` of its caller it saved `ra` and `fp`.
+#[derive(Copy, Clone, Default)]
+pub(super) struct StackFrame {
+    pub(super) size: u32,
+    pub(super) ra_slot: Option<u32>,
+    pub(super) fp_slot: Option<u32>,
+    /// `sp` moved by an amount the code does not state, so the `sp` of the caller is in `fp`.
+    pub(super) is_realigned: bool,
 }
 
 impl Cpu {
@@ -131,6 +142,89 @@ impl Cpu {
         }
         let target_index = find_paired_jump_target(self.code_words(), index.checked_sub(1)?)?;
         Some(ARENA_CODE_OFFSET + 4 * target_index)
+    }
+
+    pub(super) fn collect_function_starts(&self, entry_pc: u32) -> Vec<u32> {
+        let mut starts: Vec<u32> = (0..self.code_len)
+            .map(|index| ARENA_CODE_OFFSET + INSTRUCTION_BYTES * index)
+            .filter(|&call_pc| self.is_call_at(call_pc))
+            .filter_map(|call_pc| self.find_call_target(call_pc))
+            .chain([ARENA_CODE_OFFSET, entry_pc])
+            .collect();
+        starts.sort_unstable();
+        starts
+    }
+
+    pub(super) fn find_stack_frame(&self, start: u32, pc: u32) -> StackFrame {
+        let [start, end] = [start, pc].map(|pc| ((pc - ARENA_CODE_OFFSET) / INSTRUCTION_BYTES) as usize);
+        let mut constants = [None; 32];
+        constants[0] = Some(0u32);
+        let (mut frame, mut open) = (StackFrame::default(), StackFrame::default());
+        let mut carried: HashMap<usize, StackFrame> = HashMap::new();
+        let (mut can_be_next, mut has_jump_table) = (false, false);
+        for index in start..end {
+            if let Some(known) = carried.remove(&index) {
+                (frame, can_be_next) = (known, false);
+            }
+            let insn = self.code[index];
+            let opcode = decode_opcode(insn);
+            let is_on_sp = rd(insn) == SP && rs1(insn) == SP;
+            let is_jump = matches!(opcode, OP_JAL | OP_JALR) && rd(insn) == 0;
+            let (mut popped, mut value) = (0, None);
+            match (opcode, funct3(insn)) {
+                (OP_BRANCH | OP_JAL, _) if opcode == OP_BRANCH || is_jump => {
+                    let offset = if is_jump { imm_j(insn) } else { imm_b(insn) };
+                    let target = index.wrapping_add_signed(offset as i32 as isize / INSTRUCTION_BYTES as isize);
+                    if (index + 1..=end).contains(&target) {
+                        carried.entry(target).or_insert(frame);
+                    }
+                }
+                (OP_LUI, _) => value = Some(imm_u(insn)),
+                (OP_IMM, 0) if is_on_sp => popped = imm_i(insn),
+                (OP_IMM, 0) if rd(insn) == SP => frame.is_realigned = rs1(insn) != FP,
+                (OP_IMM, 0) => value = constants[rs1(insn)].map(|base| base.wrapping_add(imm_i(insn))),
+                (OP_IMM, 7) if is_on_sp => frame.is_realigned = true,
+                (OP_REG, 0) if is_on_sp => match constants[rs2(insn)] {
+                    Some(bytes) if funct7(insn) == 0 => popped = bytes,
+                    Some(bytes) => popped = bytes.wrapping_neg(),
+                    None => frame.is_realigned = true,
+                },
+                (OP_STORE, 2) if rs1(insn) == SP => {
+                    let slot = frame.size.wrapping_sub(imm_s(insn));
+                    match rs2(insn) {
+                        RA => frame.ra_slot = frame.ra_slot.or(Some(slot)),
+                        FP => frame.fp_slot = frame.fp_slot.or(Some(slot)),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            if !matches!(opcode, OP_BRANCH | OP_STORE) && rd(insn) != 0 {
+                constants[rd(insn)] = value;
+            }
+            // A frame that opens after a call or a jump belongs to a new function, unless an earlier branch leads there
+            if (popped as i32) < 0 && can_be_next {
+                (frame, open) = (StackFrame::default(), StackFrame::default());
+                has_jump_table = false;
+            }
+            frame.size = frame.size.wrapping_sub(popped);
+            if frame.size == 0 {
+                frame = StackFrame::default();
+            }
+            if frame.size >= open.size {
+                open = frame;
+            }
+            can_be_next = popped == 0 && (can_be_next || matches!(opcode, OP_JAL | OP_JALR));
+            if is_jump {
+                has_jump_table |= opcode == OP_JALR && rs1(insn) != RA && frame.size > 0;
+                frame = if has_jump_table || open.ra_slot.is_some() {
+                    open
+                } else {
+                    StackFrame::default()
+                };
+            }
+        }
+        carried.remove(&end).unwrap_or(frame)
     }
 
     #[inline(always)]

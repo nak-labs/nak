@@ -13,6 +13,7 @@ To target NAK from another language, a port provides four pieces:
    ```bash
    nak-pack pack path/to/app.elf --key dev.key --out app.nak
    ```
+   Compile with `-g1 -funwind-tables` (as `guests/hello-c/Makefile` does), so a crash names the file, the line, and every caller. The `.nak` stays the same size.
 
 ## Side-by-Side: Rust (`nak-sdk`) vs C99 (`nak.h`)
 
