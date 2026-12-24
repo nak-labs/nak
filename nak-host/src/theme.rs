@@ -4,7 +4,7 @@ use std::fmt::{self, Write};
 
 use nak_abi::event::ENV_DARK;
 use nak_abi::nak_file::is_forbidden_metadata_char;
-use nak_ui::{Palette, SELECTION_ALPHA, blend_opaque, calculate_contrast, with_alpha};
+use nak_ui::{Palette, SELECTION_ALPHA, blend_opaque, calculate_contrast, hex, with_alpha};
 
 use crate::settings::{find_value, split_lines};
 
@@ -30,6 +30,9 @@ pub static GRAYS: [Theme; 4] = [
 pub const OPAQUE_KEYS: [&str; 4] = ["bg", "card", "surface", "text"];
 pub const PALETTE_SLOTS: usize = 17;
 pub const THEME_SLOTS: usize = PALETTE_SLOTS + NAK_COLORS;
+pub const MAX_NAME_BYTES: usize = 64;
+/// Lines an app puts in `render` to opt into the user's app theme palette.
+pub const USER_PALETTE_CALL: &str = "if let Some(palette) = frame.user_palette() {\n    ui.palette = palette;\n}\n";
 /// A note on the parts each color paints, in the order of `Theme::list_colors`.
 pub const COLOR_NOTES: [&str; THEME_SLOTS] = [
     "Window and page background in an app, and the tab and address bar fill in nak unless set",
@@ -66,7 +69,6 @@ static EMBER: Theme = Theme {
 };
 const NAME_KEY: &str = "name";
 const DEVICE_NAMES: [&str; 4] = ["con", "prn", "aux", "nul"];
-pub const MAX_NAME_BYTES: usize = 64;
 const COPY_SUFFIX: &str = " copy";
 const NAK_COLORS: usize = 6;
 const DEFAULT_SCROLLBAR: u32 = 0xA6AD_C8FF;
@@ -298,6 +300,27 @@ pub fn format_palette_const(name: &str, theme: &Theme) -> String {
     text + "};\n"
 }
 
+/// Parses palette fields in `text` (`0xRRGG_BBAA` or `hex("#RRGGBB")`) into `theme` and returns how many of the 17
+/// distinct slots matched. Unrecognized forms and non-opaque values for `OPAQUE_KEYS` leave their color unchanged.
+pub fn read_palette_const(text: &str, theme: &mut Theme) -> usize {
+    let keys = theme.list_colors().map(|(key, _)| key);
+    let mut read = [false; PALETTE_SLOTS];
+    for line in text.lines() {
+        let code = line.split_once("//").map_or(line, |(code, _)| code);
+        for field in code.split([',', '{', '}']) {
+            if let Some((key, value)) = field.split_once(':')
+                && let Some(slot) = (keys[..PALETTE_SLOTS].iter()).position(|&slot_key| slot_key == key.trim())
+                && let Some(rgba) = parse_rust_color(value.trim())
+                && (rgba & CHANNEL_MAX == CHANNEL_MAX || !OPAQUE_KEYS.contains(&keys[slot]))
+            {
+                theme.set_color(slot, rgba);
+                read[slot] = true;
+            }
+        }
+    }
+    read.into_iter().filter(|&is_read| is_read).count()
+}
+
 /// Returns the file id for a theme named `name`, or the reason that name is refused. The id keeps ASCII letters `a` to
 /// `z`, digits, and `_` in lower case, with one `-` for each run of other characters between them, and is empty when
 /// the name has none of them (for example, a Greek name).
@@ -398,6 +421,16 @@ fn parse_color(value: &str) -> Option<u32> {
     }
 }
 
+fn parse_rust_color(value: &str) -> Option<u32> {
+    if let Some(digits) = value.strip_prefix("0x") {
+        return u32::from_str_radix(&digits.replace('_', ""), 16).ok();
+    }
+    let text = value.strip_prefix("hex(\"")?.strip_suffix("\")")?;
+    let digits = text.strip_prefix('#')?;
+    let is_color = matches!(digits.len(), 3 | 4 | 6 | 8) && digits.bytes().all(|digit| digit.is_ascii_hexdigit());
+    is_color.then(|| hex(text))
+}
+
 const fn is_dark_fill(bg: u32) -> bool {
     let [red, green, blue, _] = bg.to_be_bytes();
     2 * (red as u32 + green as u32 + blue as u32) < 3 * CHANNEL_MAX
@@ -406,8 +439,6 @@ const fn is_dark_fill(bg: u32) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::ptr;
-
-    use nak_ui::hex;
 
     use super::*;
 
@@ -508,6 +539,32 @@ pub(crate) mod tests {
         }
         let without_danger = palette_text.replace("danger=", "dnger=");
         assert_eq!(parse(&without_danger).err().as_deref(), Some("danger is missing"));
+    }
+
+    // Catches palettes restored with wrong colors, fields read from comments or calls wrapping `hex`, duplicate fields
+    // counted twice, and non-opaque page colors that the editor cannot save.
+    #[test]
+    fn the_rust_code_of_a_palette_gives_its_colors_back_and_so_does_the_hex_form() {
+        let mut read = LIGHT;
+        assert_eq!(
+            read_palette_const(&format_palette_const("Dusk", &DUSK), &mut read),
+            PALETTE_SLOTS
+        );
+        assert!(read.palette == DUSK.palette && read.is_dark);
+
+        let code = "// const OLD: Palette = Palette { text: 0x1111_11FF }\n\
+                    Palette { surface: hex(\"#102030\"), accent: hex(\"#A0B0C0D0\"), border: hex(\"#1AF\"),\n\
+                    bg: hex(\"#445566\"), bg: hex(\"#123\"), warning: hex(\"#12345\"),\n\
+                    card: 0x1020_3080, danger: with_alpha(hex(\"#112233\"), 9), ..Palette::LIGHT }";
+        assert_eq!(read_palette_const(code, &mut read), 4);
+        let palette = Palette {
+            bg: 0x1122_33FF,
+            surface: 0x1020_30FF,
+            accent: 0xA0B0_C0D0,
+            border: 0x11AA_FFFF,
+            ..DUSK.palette
+        };
+        assert!(read.palette == palette);
     }
 
     // Catches a theme of nak with a color under the least contrast of its pair, which the editor and Settings would mark

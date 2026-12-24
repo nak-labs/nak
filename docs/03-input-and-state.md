@@ -69,6 +69,8 @@ The theme picked in `about:settings` colors `nak` (its tabs, bars, built-in page
 
 `about:themes` (opened from Appearance in `about:settings`) previews custom colors live on a sample pane or across the whole window until `Esc`, and switches between editing a full `nak` theme and a 17-color app palette. `Save` writes the colors to `<data folder>/themes/<id>.theme`, which gets a card under Appearance, and `Copy` puts either the theme file text or, in palette mode, a Rust `const` `Palette` on the clipboard.
 
+To try colors on a running app, press `F12` and click **Edit colors** in the `Elements` tab. The theme editor opens beside the app and updates it live until you click **Stop** or close the editor. After **Stop**, **Turn on** applies the edited colors again. **Paste Rust code** loads a `Palette` from your source, and **Copy Rust code** copies the edited one back. Apps that call `frame.user_palette()` show the exact colors, while `nak` translates any other app.
+
 ### One Palette for the App
 
 Every frame starts with `ui.palette` set to `&Palette::GRAY` in dark mode (a dark gray palette with white buttons and blue links) and to `&Palette::LIGHT` in light mode. Dark mode is `frame.uses_dark_mode()`, which follows the theme picked in `about:settings`, or **Theme for apps** when enabled. Assign another `&'static Palette` at the top of `render()` to recolor every widget emitted after it.
@@ -142,7 +144,7 @@ fn render(frame: &Frame, ui: &mut Ui) {
 
 ### Using the App Theme With `user_palette()`
 
-`frame.user_palette()` returns the 17 colors of the theme picked under **Theme for apps**. It returns `None` while **Theme for apps** is off, or when the user chooses to keep an app's colors:
+`frame.user_palette()` returns the 17 colors picked under **Theme for apps**, or the live editor colors after clicking **Edit colors** in DevTools. It returns `None` while neither applies, or when the user chooses to keep an app's colors:
 
 ```rust
 fn render(frame: &Frame, ui: &mut Ui) {

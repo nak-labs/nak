@@ -55,6 +55,7 @@ use crate::scale::{
 use crate::scroll::{HORIZONTAL, ScrollStates, Scrollbar, VERTICAL, WheelStep};
 use crate::settings::{AppTheme, CloseLastView, SearchDraft, SettingsAction, SettingsState, StepSource};
 use crate::text_edit::{TextEdit, TextUnit, extend_unit_selection};
+use crate::theme::USER_PALETTE_CALL;
 use crate::tooltip::TooltipState;
 use crate::typed_address::{BarTarget, TypedAddress, make_absolute, parse_bar_text};
 use crate::update::{TrustedKeys, UpdatePolicy, Updater, build_release_source, read_unix_secs};
@@ -66,7 +67,8 @@ use crate::view::{
 use decode_threads::{DecodeReply, DecodeResult, DecodeThreads, order_decode_requests};
 use devtools::{
     DEVTOOLS_CORNER, DEVTOOLS_EDGES, DEVTOOLS_LEFT_EDGE, DEVTOOLS_TABS, DEVTOOLS_TOP_EDGE, DevTools, DevToolsDrag,
-    DevToolsTab, ENGINE, InspectedElement, PRESENT_MODE, format_hex, write_devtools, write_inspector_boxes,
+    DevToolsTab, EDIT_APP_COLORS, ENGINE, InspectedElement, PRESENT_MODE, format_hex, write_devtools,
+    write_inspector_boxes,
 };
 use edges::write_edge_boxes;
 use guest_input::{Capture, calculate_logical_key, calculate_modifiers, calculate_wheel, find_hid_scancode};
@@ -300,8 +302,8 @@ pub struct Shell {
     frame_log              : Option<Vec<FrameRecord>>,
     decoders               : DecodeThreads,
     has_deferred_pictures  : bool,
-    /// Whether the last frame changed the lit rows and parts of the Themes page, which the next frame draws.
-    has_new_draft_lit      : bool,
+    /// Whether the last frame built the Themes pages again after its solve, which the next frame draws.
+    has_rebuilt_editor     : bool,
     has_stopped_fetches    : bool,
 
     is_window_hidden       : bool,
@@ -391,7 +393,7 @@ impl Shell {
             frame_log: None,
             decoders: DecodeThreads::new(Arc::clone(&wake)),
             has_deferred_pictures: false,
-            has_new_draft_lit: false,
+            has_rebuilt_editor: false,
             has_stopped_fetches: false,
             is_window_hidden: false,
             hidden_budgets: HashMap::new(),
@@ -752,7 +754,7 @@ impl Shell {
             || self.fonts.glyphs.has_missing_glyphs()
             || self.fonts.deferred_query_count() != 0
             || self.has_deferred_pictures
-            || self.has_new_draft_lit
+            || self.has_rebuilt_editor
             || (0..self.tab().views.len()).any(|index| {
                 let view = self.view(index);
                 view.has_returned_job()
@@ -1039,7 +1041,7 @@ impl Shell {
             self.end_drag();
         }
         self.update_inspected_element();
-        self.has_new_draft_lit = self.follow_draft_highlight(pointer_view);
+        self.has_rebuilt_editor = self.rebuild_changed_editor(pointer_view);
         let tooltip_solved = self.solve_cut_tooltip(&rects, &mut slot.primitives[view_primitives..view_capacity]);
         view_primitives += tooltip_solved.emitted_primitives;
         view_dropped += tooltip_solved.dropped_primitives;
@@ -3096,6 +3098,7 @@ impl Shell {
                     self.awaits_opening_frames = true;
                 }
             }
+            EDIT_APP_COLORS => self.edit_app_colors(window_w, window_h),
             DISMISS_OPEN_ERROR => self.tab_mut().open_error = None,
             _ => {
                 if let Some(index) = self.find_tab_index(TAB_CLOSE_ID_NAME, id) {
@@ -3298,6 +3301,7 @@ impl Shell {
         };
         tooltips.anchors.clear();
         let devtools = &self.devtools;
+        let edits_app_colors = !is_app_mode && self.active_view().accepts_guest_input();
         let inspected = self
             .find_inspected_element()
             .filter(|_| devtools.is_showing(DevToolsTab::Elements));
@@ -3376,6 +3380,7 @@ impl Shell {
                             devtools,
                             tab,
                             inspected,
+                            edits_app_colors,
                             devtools_size,
                             highlighted_id,
                             default_zoom_pct,
@@ -3653,6 +3658,25 @@ impl Shell {
             self.load_into_view(index, Ok(view), HistoryWrite::Clear, window_w, window_h);
             self.activate_view(index);
             self.revealed_view = self.find_reveal_zone_view();
+        }
+    }
+
+    // Close DevTools so it does not cover the editor pane.
+    fn edit_app_colors(&mut self, window_w: u32, window_h: u32) {
+        let app = self.active_view();
+        let Some(id) = app.calculate_app_color_id() else {
+            return;
+        };
+        let name = app.format_app_name().into_owned();
+        self.settings.start_live_app(id, name);
+        self.devtools.visible = false;
+        let views = &self.tab().views;
+        if let Some(index) = views.iter().position(View::is_themes_page) {
+            self.activate_view(index);
+        } else if views.len() < MAX_VIEWS {
+            self.show_in_new_view(View::from_page(HostPage::Themes), window_w, window_h);
+        } else {
+            self.open_tab(Ok(View::from_page(HostPage::Themes)), window_w, window_h);
         }
     }
 
@@ -5200,8 +5224,11 @@ impl Shell {
         if waits_for_updater && self.updater.is_busy() {
             return;
         }
-        if action == SettingsAction::CopyDraft {
-            write_clipboard(&self.settings.format_draft());
+        match action {
+            SettingsAction::CopyDraft => write_clipboard(&self.settings.format_draft()),
+            SettingsAction::CopyPaletteCall => write_clipboard(USER_PALETTE_CALL),
+            SettingsAction::PasteDraft => self.settings.paste_draft(&read_clipboard().unwrap_or_default()),
+            _ => {}
         }
         let was_replacing = self.settings.is_replacing();
         let has_update_change = match action {
@@ -5798,14 +5825,17 @@ impl Shell {
         }
     }
 
-    // @INVARIANT A row shows a typed text, and the Replace dialog stays, only while a View shows the Themes page, so a
-    // closed editor tab leaves neither behind
+    // @INVARIANT Typed hex text, Replace dialogs, and live app colors stay active only while a View shows `about:themes`.
     fn follow_themes_page(&mut self) {
-        if !self.has_themes_page()
-            && let Some(draft) = &mut self.settings.theme_draft
-        {
-            draft.typed = None;
-            draft.replacing = None;
+        if !self.has_themes_page() {
+            if let Some(draft) = &mut self.settings.theme_draft {
+                draft.typed = None;
+                draft.replacing = None;
+            }
+            self.settings.stopped_app = None;
+            if self.settings.live_app.take().is_some() {
+                self.rebuild_from_settings();
+            }
         }
         self.follow_draft_theme();
     }
@@ -5814,21 +5844,20 @@ impl Shell {
         (self.tabs.iter().flat_map(|tab| &tab.views)).any(View::is_themes_page)
     }
 
-    // The part of the preview or the row of a color under the pointer of the Themes page lights the rows or the parts
-    // that share its colors. It runs once a frame on the solved Views, so a scroll, a key and a change of the tab move
-    // the lit set as a pointer move does. Returns whether the lit set changed, the one case that builds the Themes
-    // pages again
-    fn follow_draft_highlight(&mut self, pointer_view: Option<usize>) -> bool {
+    // Updates preview/row highlights from the pointer and checks whether the live app switched translation state.
+    // Returns whether any Themes page was rebuilt. A live app takes the place of the preview, so no row lights then.
+    fn rebuild_changed_editor(&mut self, pointer_view: Option<usize>) -> bool {
+        let has_new_palette_read = self.follow_palette_read();
         let [pointer_x, pointer_y] = [self.input.pointer_x, self.input.pointer_y].map(i32::from);
         let last = self.settings.draft_lit;
         let page = pointer_view
             .map(|index| self.view(index))
-            .filter(|view| view.is_themes_page());
+            .filter(|view| view.is_themes_page() && self.settings.live_app.is_none());
         let lit = page.and_then(|view| {
             let hover_ids = view.collect_hover_ids(pointer_x, pointer_y);
             hover_ids.into_iter().find_map(|id| find_draft_lit(id, last))
         });
-        if lit == last {
+        if lit == last && !has_new_palette_read {
             return false;
         }
         self.settings.draft_lit = lit;
@@ -5843,6 +5872,19 @@ impl Shell {
         true
     }
 
+    // Keep the previous notice until a frame drawn with the new live theme lands, avoiding banner flicker during edits.
+    fn follow_palette_read(&mut self) -> bool {
+        let Some(live) = &mut self.settings.live_app else {
+            return false;
+        };
+        let mut views = self.tabs.iter().flat_map(|tab| &tab.views);
+        let was_translated = live.is_translated;
+        if let Some(reads_palette) = views.find_map(|view| view.find_palette_read(live)) {
+            live.is_translated = !reads_palette;
+        }
+        live.is_translated != was_translated
+    }
+
     // The whole window takes the colors of the theme under edit when an edit ends, a drag at its release
     fn settle_theme_draft(&mut self, source: StepSource) {
         let has_stored = self.settings.settle_draft(source);
@@ -5851,11 +5893,11 @@ impl Shell {
         }
     }
 
-    // @INVARIANT The whole window takes the theme under edit in nak mode while the active View of the active tab
-    // shows the Themes page, so a press on a card of Settings in another tab or pane shows the picked theme
+    // @INVARIANT Window-wide preview applies only in `nak` mode when the active View is `about:themes`, whereas the live
+    // app keeps its preview colors while its own pane is active.
     fn follow_draft_theme(&mut self) -> bool {
         let is_editor_active = self.view(self.tab().active_view).is_themes_page();
-        let has_new_theme = self.settings.follow_edited_theme(is_editor_active);
+        let has_new_theme = self.settings.follow_edited_theme(is_editor_active) | self.settings.follow_live_app();
         if has_new_theme {
             self.rebuild_from_settings();
         }

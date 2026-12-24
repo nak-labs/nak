@@ -4,6 +4,7 @@
 
 - **Restart** button on `about:updates` after an update, which starts the new version with the same options and closes the tabs of that window
 - **Theme for apps** in `about:settings` (off by default) to recolor apps with a chosen theme while keeping text readable and pictures unchanged, plus **Keep the colors of this app** in an app's right-click menu
+- **Edit colors** in the `Elements` tab of DevTools, opening the theme editor beside a running app so each change shows live, plus **Paste Rust code** in the editor to start from a `Palette` copied from source
 - **`Frame::user_palette`** so an app can paint directly with the **Theme for apps** colors without Host recoloring
 - **mdBook includes** in local pages and packed sites, expanding `{{#include}}` and `{{#rustdoc_include}}` directives (with live reload on save for local pages) and opening or packing a book's `src` directory directly with `nak my-book` and `nak-pack pack my-book`
 - **Color helpers on `Palette`** (`toward_text`, `readable_on`, and `readable_text_on`) to derive shades and adjust app colors for readability on both dark and light palettes
@@ -23,6 +24,7 @@
 
 ### Fixed
 
+- A theme draft in `about:themes` keeps its colors for `nak` when switching to **Palette for an app**, which now uses its own separate draft file
 - `nakd` keeps serving when stdout is closed, full, or failing to write
 
 ## v0.2.0 (2026-12-20)

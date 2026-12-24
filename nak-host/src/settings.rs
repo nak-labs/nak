@@ -25,7 +25,7 @@ use crate::scroll::{ScrollPreferences, WheelStep};
 use crate::theme::{
     GRAYS, MAX_NAME_BYTES, MAX_THEME_FILE_BYTES, MAX_THEME_FILES, MISNAMED_THEME_SUFFIX, PALETTE_SLOTS,
     THEME_FILE_SUFFIX, THEME_SLOTS, THEMES, Theme, build_theme_id, find_theme_name, format_palette_const,
-    format_theme_file, is_theme_name, keep_theme, parse_theme_file, parse_typed_color,
+    format_theme_file, is_theme_name, keep_theme, parse_theme_file, parse_typed_color, read_palette_const,
 };
 use crate::update::UpdateStatus;
 
@@ -87,7 +87,9 @@ const DEFAULT_PICTURE_MEMORY_BYTES: usize = 512 << 20;
 const FORMER_SYSTEM_THEME: &str = "system";
 const UNNAMED_THEME_ID: &str = "theme";
 const UNNAMED_THEME_IDS: u32 = 1000;
-const MAX_DRAFT_ENTRIES: usize = 2 * MAX_THEME_FILES;
+/// A theme id does not hold a dot, so a version of nak with one draft per theme skips the file.
+const PALETTE_DRAFT_SUFFIX: &str = ".palette.theme";
+const MAX_DRAFT_ENTRIES: usize = 4 * MAX_THEME_FILES;
 const DRAFT_NOT_SAVED: &str = "Draft not saved: ";
 const DRAFT_HISTORY_STEPS: usize = 60;
 /// The zooms an older nak wrote to settings.cfg that left `ZOOM_STEPS` on 2026-12-02, read as the nearest step.
@@ -211,6 +213,12 @@ pub enum SettingsAction {
     CancelReplace,
     /// The Shell puts `SettingsState::format_draft` on the clipboard.
     CopyDraft,
+    /// The Shell gives the text of the clipboard to `SettingsState::paste_draft`.
+    PasteDraft,
+    /// The Shell puts `USER_PALETTE_CALL` on the clipboard.
+    CopyPaletteCall,
+    StopLiveApp,
+    ResumeLiveApp,
     Register,
     Unregister,
     Install,
@@ -250,7 +258,7 @@ pub struct ThemeDraft {
     pub picked     : usize,
     /// The text as typed in the field of the picked row while that field has the focus, which may be no color.
     pub typed      : Option<String>,
-    /// The result of the last Save or Copy, or the failure of the last write of a draft.
+    /// The result of the last Save, Copy or Paste, or the failure of the last write of a draft.
     pub message    : Option<DraftMessage>,
     /// Whether a color changed since the theme was last stored as a draft.
     pub has_change : bool,
@@ -277,7 +285,19 @@ impl ThemeDraft {
     }
 }
 
-/// A theme under edit that differs from the theme it started from, kept as `<start id>.theme` in the drafts folder.
+/// App currently displaying live colors from the theme editor.
+pub struct LiveApp {
+    /// App identifier returned by `View::calculate_app_color_id`.
+    pub id: String,
+    pub name: String,
+    /// Kept copy of the edited theme last pushed to the app, set by `follow_live_app`.
+    pub theme: Option<&'static Theme>,
+    /// Whether the last frame drawn with `theme` did not call `user_palette()`, `false` before the first one.
+    pub is_translated: bool,
+}
+
+/// A theme under edit that differs from its starting theme, stored in the drafts folder as `<start id>.theme` for `nak`
+/// and `<start id>.palette.theme` for app palettes.
 #[derive(Clone, PartialEq)]
 pub struct StoredDraft {
     /// The id of the theme whose colors the draft started from.
@@ -317,7 +337,7 @@ impl StoredDraft {
 pub enum StepSource {
     /// A card or a mode that shows a theme and leaves the stored drafts as they are.
     Shown,
-    /// The release of a drag of the picker or a mode switch that gave other colors, one step each.
+    /// The release of a drag of the picker, a paste or a mode switch that took changed colors along, one step each.
     Single,
     /// A letter typed in the hex field of this row. It goes on the step of the letter before it in the same focus.
     Typed(usize),
@@ -403,9 +423,12 @@ pub struct SettingsState {
     pub dragged_zoom    : Option<SettingsAction>,
     pub search_draft    : Option<SearchDraft>,
     pub theme_draft     : Option<ThemeDraft>,
-    /// The drafts of the drafts folder, one per theme a draft started from.
+    /// The drafts of the drafts folder, one per mode for each theme a draft started from.
     pub stored_drafts   : Vec<StoredDraft>,
     pub draft_lit       : Option<DraftLit>,
+    pub live_app        : Option<LiveApp>,
+    /// App that Stop took out of `live_app`, kept for **Turn on** until the last theme editor closes.
+    pub stopped_app     : Option<LiveApp>,
 
     pub data_dir        : Option<DataDir>,
     pub move_target     : Option<DataDir>,
@@ -463,6 +486,9 @@ impl SettingsState {
     /// Returns the theme applied to `app`, or `None` when it keeps its author's colors. `app` is the id from
     /// `View::calculate_app_color_id`.
     pub fn find_app_theme(&self, app: &str) -> Option<&'static Theme> {
+        if let Some(live) = self.live_app.as_ref().filter(|live| live.id == app) {
+            return live.theme;
+        }
         match self.values.app_theme {
             _ if self.keeps_app_colors(app) => None,
             AppTheme::Off => None,
@@ -501,14 +527,15 @@ impl SettingsState {
         draft.or_else(|| self.find_opening_draft())
     }
 
+    /// The mode of the editor, «Theme for nak» or «Palette for an app».
+    pub fn is_draft_for_nak(&self) -> bool {
+        self.find_edited_draft().is_none_or(|edited| edited.is_for_nak)
+    }
+
     /// Whether the editor shows the stored draft of its theme, so the card of the draft has the ring.
     pub fn shows_stored_draft(&self) -> bool {
-        match &self.theme_draft {
-            Some(draft) => {
-                self.is_draft_changed() && find_stored_draft(&self.stored_drafts, draft.edited.start_id).is_some()
-            }
-            None => self.find_opening_draft().is_some(),
-        }
+        let edited = self.find_edited_draft().filter(|_| self.has_unsaved_colors());
+        edited.is_some_and(|edited| self.find_stored_draft(edited.start_id, edited.is_for_nak).is_some())
     }
 
     // A palette writes 17 colors, so «Overwrite» stays with the mode for nak and keeps the colors of nak of the file
@@ -589,7 +616,7 @@ impl SettingsState {
             }
             SettingsAction::StartDraft(start) => self.open_theme(start),
             SettingsAction::OpenDraft(start_id) => {
-                if let Some(stored) = find_stored_draft(&self.stored_drafts, start_id).cloned() {
+                if let Some(stored) = self.find_stored_draft(start_id, self.is_draft_for_nak()).cloned() {
                     self.open_draft(stored);
                 }
             }
@@ -601,19 +628,7 @@ impl SettingsState {
                 }
                 self.record_draft_step(StepSource::Removed(start_id));
             }
-            SettingsAction::SetDraftForNak(is_for_nak) => {
-                let is_shown = self.shows_stored_draft();
-                let draft = self.start_draft();
-                draft.edited.is_for_nak = is_for_nak;
-                draft.typed = None;
-                draft.follow_mode();
-                // A theme shown as it is keeps its stored draft, unless the mode gave it other colors
-                let source = match is_shown || self.is_draft_changed() {
-                    true => StepSource::Single,
-                    false => StepSource::Shown,
-                };
-                self.record_draft_step(source);
-            }
+            SettingsAction::SetDraftForNak(is_for_nak) => self.set_draft_mode(is_for_nak),
             SettingsAction::SaveDraft => {
                 let target = self.find_save_target();
                 self.save_or_ask(target);
@@ -631,9 +646,11 @@ impl SettingsState {
                 }
             }
             SettingsAction::CancelReplace => self.start_draft().replacing = None,
-            SettingsAction::CopyDraft => {
+            SettingsAction::CopyDraft | SettingsAction::CopyPaletteCall => {
                 let draft = self.start_draft();
-                let copied = if draft.edited.is_for_nak {
+                let copied = if action == SettingsAction::CopyPaletteCall {
+                    "the call as Rust code"
+                } else if draft.edited.is_for_nak {
                     "the theme file text"
                 } else {
                     "the palette as Rust code"
@@ -642,6 +659,12 @@ impl SettingsState {
                     text: format!("Copied {copied}"),
                     is_refusal: false,
                 });
+            }
+            SettingsAction::StopLiveApp => self.stopped_app = self.live_app.take(),
+            SettingsAction::ResumeLiveApp => {
+                if let Some(app) = self.stopped_app.take() {
+                    self.start_live_app(app.id, app.name);
+                }
             }
             SettingsAction::AutoHideAddressBar => self.write_key(ADDRESS_BAR_KEY, AUTO_HIDE),
             SettingsAction::AlwaysShowAddressBar => self.write_key(ADDRESS_BAR_KEY, ALWAYS),
@@ -711,8 +734,11 @@ impl SettingsState {
                 let value = if self.values.checks_updates { OFF } else { ON };
                 self.write_key(CHECK_UPDATES_KEY, value);
             }
-            // The Shell hands these to the updater
-            SettingsAction::CheckForUpdates | SettingsAction::InstallUpdate | SettingsAction::Restart => {}
+            // The Shell hands these to the updater, and the clipboard to `paste_draft`
+            SettingsAction::CheckForUpdates
+            | SettingsAction::InstallUpdate
+            | SettingsAction::Restart
+            | SettingsAction::PasteDraft => {}
         }
     }
 
@@ -826,7 +852,7 @@ impl SettingsState {
         let edited = draft.edited.clone();
         self.draft_history.rename(text.as_bytes());
         if self.shows_stored_draft() {
-            self.put_stored_draft(edited.start_id, Some(edited));
+            self.put_stored_draft(edited.start_id, edited.is_for_nak, Some(edited));
         }
     }
 
@@ -856,26 +882,65 @@ impl SettingsState {
         }
     }
 
+    /// Parses palette colors from `text` into the edited theme as a single undo step.
+    pub fn paste_draft(&mut self, text: &str) {
+        let draft = self.start_draft();
+        let read = read_palette_const(text, &mut draft.edited.theme);
+        draft.follow_mode();
+        draft.message = (read < PALETTE_SLOTS).then(|| DraftMessage {
+            text: match read {
+                0 => "Not pasted: the clipboard has no palette".to_owned(),
+                _ => format!("Pasted {read} of {PALETTE_SLOTS} colors"),
+            },
+            is_refusal: read == 0,
+        });
+        self.record_draft_step(StepSource::Single);
+    }
+
+    /// Starts live color editing for `id`, switching the editor to **Palette for an app**.
+    // @INVARIANT Initialize `theme_draft` here so a theme picked in Settings leaves the live colors alone, and clear any
+    // open Overwrite dialog so it cannot write 17 palette colors over a full `nak` theme.
+    pub fn start_live_app(&mut self, id: String, name: String) {
+        let draft = self.start_draft();
+        draft.replacing = None;
+        // Keep an unmodified theme shown in palette mode instead of jumping onto its stored draft.
+        if draft.edited.is_for_nak {
+            self.set_draft_mode(false);
+        }
+        self.stopped_app = None;
+        self.live_app = Some(LiveApp {
+            id,
+            name,
+            theme: None,
+            is_translated: false,
+        });
+    }
+
+    /// Pushes the edited theme to the live app, waiting until picker drags release. Returns whether the theme changed.
+    pub fn follow_live_app(&mut self) -> bool {
+        let is_in_drag = self.theme_draft.as_ref().is_some_and(|draft| draft.has_change);
+        let Some(shown) = self.live_app.as_ref().filter(|_| !is_in_drag).map(|live| live.theme) else {
+            return false;
+        };
+        let theme = self.keep_edited_theme(shown);
+        if let Some(live) = &mut self.live_app {
+            live.theme = theme;
+        }
+        shown.map(ptr::from_ref) != theme.map(ptr::from_ref)
+    }
+
     /// Puts the theme the editor shows on the whole window while the active View of the active tab shows the Themes page
-    /// (`is_editor_active`) and the editor is in the mode «Theme for nak». Otherwise the window has the picked theme. A drag of the picker reaches the window at its release, when `settle_draft` runs. Returns
-    /// whether the theme of the window changed.
+    /// (`is_editor_active`) and the editor is in the mode «Theme for nak». Otherwise the window has the picked theme. A
+    /// drag of the picker reaches the window at its release, when `settle_draft` runs. Returns whether the theme of the
+    /// window changed.
     pub fn follow_edited_theme(&mut self, is_editor_active: bool) -> bool {
         let is_in_drag = self.theme_draft.as_ref().is_some_and(|draft| draft.has_change);
         // A drag that starts in a pane the press made active puts the draft on the window at once
         if is_editor_active && is_in_drag && self.window_draft.is_some() {
             return false;
         }
-        let edited = is_editor_active.then(|| self.find_edited_draft()).flatten();
-        let shown = edited.filter(|edited| edited.is_for_nak).map(|edited| Theme {
-            id: "",
-            name: "",
-            ..edited.theme
-        });
-        // @PERF A frame of an open editor finds the theme of the window unchanged here, with no search of the kept list
-        let shown = shown.map(|theme| match self.window_draft {
-            Some(kept) if *kept == theme => kept,
-            _ => keep_theme("", "", theme, &mut self.kept_themes),
-        });
+        let takes_edited = is_editor_active && self.is_draft_for_nak();
+        let shown = (takes_edited.then(|| self.keep_edited_theme(self.window_draft))).flatten();
         let has_changed = shown.map(ptr::from_ref) != self.window_draft.map(ptr::from_ref);
         self.window_draft = shown;
         has_changed
@@ -1205,7 +1270,9 @@ impl SettingsState {
         let entries = fs::read_dir(&dir).into_iter().flatten().flatten();
         for entry in entries.take(MAX_DRAFT_ENTRIES) {
             let name = entry.file_name();
-            let start_id = name.to_str().and_then(|name| name.strip_suffix(THEME_FILE_SUFFIX));
+            let name = name.to_str().unwrap_or_default();
+            let palette_id = name.strip_suffix(PALETTE_DRAFT_SUFFIX);
+            let start_id = palette_id.or_else(|| name.strip_suffix(THEME_FILE_SUFFIX));
             let Some(start) = start_id.and_then(|id| self.find_theme(id)) else {
                 continue;
             };
@@ -1216,15 +1283,57 @@ impl SettingsState {
             if let Ok(Some((bytes, _))) = read
                 && let Ok(text) = str::from_utf8(&bytes)
             {
-                self.stored_drafts.push(parse_stored_draft(text, start));
+                self.stored_drafts
+                    .push(parse_stored_draft(text, start, palette_id.is_none()));
             }
         }
     }
 
-    // The stored draft the editor shows before its first edit, the one of the picked theme
+    fn find_stored_draft(&self, start_id: &str, is_for_nak: bool) -> Option<&StoredDraft> {
+        let mut drafts = self.stored_drafts.iter();
+        drafts.find(|stored| stored.start_id == start_id && stored.is_for_nak == is_for_nak)
+    }
+
+    // Stored draft shown before the first edit, preferring the `nak` draft over the palette draft.
     fn find_opening_draft(&self) -> Option<&StoredDraft> {
-        let stored = find_stored_draft(&self.stored_drafts, self.picked_theme().id);
-        stored.filter(|_| self.theme_draft.is_none())
+        let id = self.picked_theme().id;
+        let drafts = (self.stored_drafts.iter()).filter(|stored| self.theme_draft.is_none() && stored.start_id == id);
+        drafts.max_by_key(|stored| stored.is_for_nak)
+    }
+
+    // The kept value of the theme under edit, `shown` while it is still that one
+    // @PERF A frame of an open editor finds its theme in `shown`, without a search of the kept list
+    fn keep_edited_theme(&mut self, shown: Option<&'static Theme>) -> Option<&'static Theme> {
+        let theme = Theme {
+            id: "",
+            name: "",
+            ..self.find_edited_draft()?.theme
+        };
+        let kept = shown.filter(|kept| **kept == theme);
+        Some(kept.unwrap_or_else(|| keep_theme("", "", theme, &mut self.kept_themes)))
+    }
+
+    // Opens the stored draft for the target mode, or carries the current colors over while leaving the previous mode's
+    // draft untouched. Unedited themes reset cleanly because palette mode drops `nak`-only colors.
+    fn set_draft_mode(&mut self, is_for_nak: bool) {
+        let mut edited = self.start_draft().edited.clone();
+        edited.is_for_nak = is_for_nak;
+        if !self.has_unsaved_colors()
+            && let Some(start) = self.find_theme(edited.start_id)
+        {
+            edited = StoredDraft {
+                name: edited.name,
+                ..StoredDraft::from_theme(start, is_for_nak)
+            };
+        }
+        let stored = self.find_stored_draft(edited.start_id, is_for_nak).cloned();
+        let has_stored = stored.is_some();
+        self.start_draft().open(stored.unwrap_or(edited));
+        let source = match !has_stored && self.has_unsaved_colors() {
+            true => StepSource::Single,
+            false => StepSource::Shown,
+        };
+        self.record_draft_step(source);
     }
 
     // Puts the editor on `start` in the mode it is in, with the name of a new theme
@@ -1238,9 +1347,9 @@ impl SettingsState {
         self.record_draft_step(StepSource::Shown);
     }
 
-    // @INVARIANT A change makes the theme under edit the stored draft of the theme it started from while its colors
-    // differ from that theme, and removes that draft once they are the same. A step that only shows a theme leaves its
-    // draft as it is. Each step keeps the stored draft it replaced, so an undo puts that one back
+    // @INVARIANT A change makes the theme under edit the stored draft of its mode and of the theme it started from
+    // while its colors differ from that theme, and removes that draft once they are the same. A step that only shows a
+    // theme leaves its draft as it is. Each step keeps the stored draft it replaced, so an undo puts that one back
     fn record_draft_step(&mut self, source: StepSource) {
         let Some(draft) = &self.theme_draft else {
             return;
@@ -1249,9 +1358,9 @@ impl SettingsState {
         let (start_id, stores_edited) = match source {
             StepSource::Shown => (edited.start_id, false),
             StepSource::Removed(start_id) => (start_id, false),
-            _ => (edited.start_id, self.is_draft_changed()),
+            _ => (edited.start_id, self.has_unsaved_colors()),
         };
-        let before = find_stored_draft(&self.stored_drafts, start_id);
+        let before = self.find_stored_draft(start_id, edited.is_for_nak);
         let has_new_draft = source != StepSource::Shown && before != stores_edited.then_some(edited);
         let step = DraftStep {
             edited: StepDraft::from_stored(edited),
@@ -1275,17 +1384,19 @@ impl SettingsState {
             true => step.stores_edited.then_some(step.edited),
             false => step.stored_before,
         };
-        self.put_stored_draft(start_id, draft.map(StepDraft::to_stored));
+        self.put_stored_draft(start_id, step.edited.is_for_nak, draft.map(StepDraft::to_stored));
     }
 
-    fn is_draft_changed(&self) -> bool {
-        self.theme_draft.is_some() && self.has_unsaved_colors()
-    }
-
-    // Writes or removes the stored draft of one theme, in `stored_drafts` and in the drafts folder alike
-    fn put_stored_draft(&mut self, start_id: &'static str, draft: Option<StoredDraft>) {
-        let at = (self.stored_drafts.iter()).position(|stored| stored.start_id == start_id);
-        let file_name = format!("{start_id}{THEME_FILE_SUFFIX}");
+    // Writes or removes the stored draft of one theme and mode, in `stored_drafts` and in the drafts folder alike
+    fn put_stored_draft(&mut self, start_id: &'static str, is_for_nak: bool, draft: Option<StoredDraft>) {
+        let at = (self.stored_drafts.iter())
+            .position(|stored| stored.start_id == start_id && stored.is_for_nak == is_for_nak);
+        let suffix = if is_for_nak {
+            THEME_FILE_SUFFIX
+        } else {
+            PALETTE_DRAFT_SUFFIX
+        };
+        let file_name = format!("{start_id}{suffix}");
         let Some(draft) = draft else {
             if let Some(at) = at {
                 self.stored_drafts.remove(at);
@@ -1316,7 +1427,7 @@ impl SettingsState {
                     text: format!("{DRAFT_NOT_SAVED}{reason}"),
                     is_refusal: true,
                 }),
-                // A write that passes takes back the line of a write that failed, and the line of a Save or a Copy stays
+                // Clear only prior draft-save errors so Save, Copy, or Paste messages stay visible.
                 Ok(()) => (draft.message.take()).filter(|message| !message.text.starts_with(DRAFT_NOT_SAVED)),
             };
         }
@@ -1324,12 +1435,10 @@ impl SettingsState {
 
     fn start_draft(&mut self) -> &mut ThemeDraft {
         let picked_theme = self.picked_theme();
-        let stored = find_stored_draft(&self.stored_drafts, picked_theme.id);
+        let stored = self.find_opening_draft().cloned();
         let history = &mut self.draft_history;
         self.theme_draft.get_or_insert_with(|| {
-            let edited = stored
-                .cloned()
-                .unwrap_or_else(|| StoredDraft::from_theme(picked_theme, true));
+            let edited = stored.unwrap_or_else(|| StoredDraft::from_theme(picked_theme, true));
             let step = DraftStep {
                 edited: StepDraft::from_stored(&edited),
                 stored_id: None,
@@ -1613,7 +1722,8 @@ impl StepDraft {
 #[derive(Clone, Copy)]
 struct DraftStep {
     edited: StepDraft,
-    /// The theme whose stored draft the step changed, `None` for a step that left the stored drafts as they were.
+    /// The theme whose stored draft in the mode of `edited` the step changed, `None` for a step that left the stored
+    /// drafts as they were.
     stored_id: Option<&'static str>,
     /// The stored draft of that theme from before the step, where `None` is no draft.
     stored_before: Option<StepDraft>,
@@ -1884,23 +1994,17 @@ fn format_low_contrasts(file_name: &str, theme: &Theme) -> Option<String> {
     (!pairs.is_empty()).then(|| format!("Low contrast in {file_name} ({pairs})"))
 }
 
-fn find_stored_draft<'a>(stored_drafts: &'a [StoredDraft], start_id: &str) -> Option<&'a StoredDraft> {
-    stored_drafts.iter().find(|stored| stored.start_id == start_id)
-}
-
 // The draft of `start` in `text`, read without the rules of a theme file, so a half-made draft comes back. A color
 // the text lacks, or holds in a form the hex field of its row refuses, stays the color of `start`
-fn parse_stored_draft(text: &str, start: &'static Theme) -> StoredDraft {
+fn parse_stored_draft(text: &str, start: &'static Theme, is_for_nak: bool) -> StoredDraft {
     let lines = split_lines(text);
-    let mut stored = StoredDraft::from_theme(start, false);
+    let mut stored = StoredDraft::from_theme(start, is_for_nak);
     for (slot, (key, _)) in start.list_colors().into_iter().enumerate() {
         if let Some(rgba) = find_value(&lines, key).and_then(|value| parse_typed_color(key, value)) {
             stored.theme.set_color(slot, rgba);
-            stored.is_for_nak |= slot >= PALETTE_SLOTS;
         }
     }
-    // Save and the drafts write the palette mode as a file without the colors of nak
-    if !stored.is_for_nak {
+    if !is_for_nak {
         stored.theme.follow_palette();
     }
     if let Some(name) = find_theme_name(text).filter(|name| is_theme_name(name)) {

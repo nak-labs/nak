@@ -7,6 +7,7 @@ use crate::pages::{
     SETTINGS_CARDS, ThemeCardIds, find_draft_lit,
 };
 use crate::settings::{AppTheme, DraftLit};
+use crate::shell::devtools::EDIT_APP_COLORS;
 use crate::shell::ui::{ADDRESS_ID_NAME, BAR};
 use crate::theme::{
     COLOR_NOTES, GRAYS, LIGHT, MAX_THEME_FILE_BYTES, MAX_THEME_FILES, MIN_TEXT_CONTRAST, MOCHA, PALETTE_SLOTS,
@@ -116,6 +117,122 @@ fn an_app_that_takes_the_palette_shows_the_exact_colors_of_each_picked_theme_and
     let [x, y] = open_app_menu(&mut shell, &mut buffers).expect("the menu has the entry");
     click_at(&mut shell, &mut buffers, x, y);
     assert_eq!(wait_for_new_look(&mut shell, &mut buffers, &look), own_look);
+}
+
+// Catches an app missing live updates (open, typed color, paste), updating mid-drag, losing colors on pane focus,
+// keeping them after Stop or closing the editor, a **Turn on** that brings back older colors or outlives the editor,
+// opening a second editor, or misreporting `user_palette()` across apps.
+#[test]
+fn edit_colors_shows_the_colors_of_the_editor_in_the_app_until_stop_or_the_close_of_the_editor() {
+    let dir = TempDir::create("shell-live-app");
+    let files = GuestFiles::write("live_app", 2);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_app_beside_settings(&dir, &files, "form", "Country", &mut buffers);
+    let own_look = read_app_look(&shell);
+    let has_line =
+        |shell: &Shell| find_settings_button(shell.view(0), &shell.settings, SettingsAction::CopyPaletteCall).is_some();
+    let mut look = own_look.clone();
+    let mut wait_for_app = |shell: &mut Shell, buffers: &mut FrameBuffers| {
+        look = wait_for_new_look(shell, buffers, &look);
+        assert!(!has_line(shell));
+        look.clone()
+    };
+    open_through_bar(&mut shell, "about:themes");
+    shell.activate_view(1);
+    click_edit_colors(&mut shell, &mut buffers);
+    assert!(shell.tab().active_view == 0 && shell.tab().views.len() == 2 && !shell.devtools.visible);
+    assert_eq!(wait_for_app(&mut shell, &mut buffers)[0], SLATE.palette.bg);
+
+    type_color(&mut shell, &mut buffers, find_slot("bg"), "#102030");
+    assert_eq!(wait_for_app(&mut shell, &mut buffers)[0], 0x1020_30FF);
+    type_color(&mut shell, &mut buffers, find_slot("text"), "#E8C0D0");
+    assert!(wait_for_app(&mut shell, &mut buffers).contains(&0xE8C0_D0FF));
+    let square = find_picker_part(&shell, COLOR_FIELD_SQUARE).unwrap();
+    bring_view_element_into_view(&mut shell, &mut buffers, square, [1280, 800]);
+    move_into_part(&mut shell, square, [300, 100]);
+    buffers.draw(&mut shell);
+    press_left(&mut shell);
+    buffers.draw(&mut shell);
+    let read_live_text = |shell: &Shell| shell.settings.live_app.as_ref().unwrap().theme.unwrap().palette.text;
+    assert!(read_picker_color(&shell) != 0xE8C0_D0FF && read_live_text(&shell) == 0xE8C0_D0FF);
+    release_left(&mut shell);
+    let edited_look = wait_for_app(&mut shell, &mut buffers);
+    assert_eq!(read_live_text(&shell), read_picker_color(&shell));
+
+    shell.activate_view(1);
+    buffers.draw(&mut shell);
+    while wait_for_arrivals(&mut shell) {
+        buffers.draw(&mut shell);
+    }
+    assert_eq!(read_app_look(&shell), edited_look);
+    write_clipboard("no palette");
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::PasteDraft);
+    assert_eq!(read_draft_message(&shell).1, SLATE.palette.danger);
+    write_clipboard("Palette { bg: 0x2030_40FF }");
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::PasteDraft);
+    assert_eq!(wait_for_app(&mut shell, &mut buffers)[0], 0x2030_40FF);
+    let line = ("Pasted 1 of 17 colors".to_owned(), SLATE.palette.text_muted);
+    assert_eq!(read_draft_message(&shell), line);
+    assert!(shell.step_history(false));
+    assert_eq!(wait_for_app(&mut shell, &mut buffers), edited_look);
+
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::StopLiveApp);
+    assert_eq!(wait_for_app(&mut shell, &mut buffers), own_look);
+    type_color(&mut shell, &mut buffers, find_slot("bg"), "#304050");
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::ResumeLiveApp);
+    assert_eq!(wait_for_app(&mut shell, &mut buffers)[0], 0x3040_50FF);
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::StopLiveApp);
+    assert_eq!(wait_for_app(&mut shell, &mut buffers), own_look);
+    shell.activate_view(1);
+    click_edit_colors(&mut shell, &mut buffers);
+    assert_eq!(wait_for_app(&mut shell, &mut buffers)[0], 0x3040_50FF);
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::StopLiveApp);
+    assert_eq!(wait_for_app(&mut shell, &mut buffers), own_look);
+    open_through_bar(&mut shell, "about:settings");
+    buffers.draw(&mut shell);
+    open_through_bar(&mut shell, "about:themes");
+    buffers.draw(&mut shell);
+    let resume = find_settings_button(shell.view(0), &shell.settings, SettingsAction::ResumeLiveApp);
+    assert!(resume.is_none());
+    shell.activate_view(1);
+    click_edit_colors(&mut shell, &mut buffers);
+    assert_eq!(wait_for_app(&mut shell, &mut buffers)[0], 0x3040_50FF);
+    shell.activate_view(0);
+    open_through_bar(&mut shell, "about:settings");
+    buffers.draw(&mut shell);
+    assert_eq!(wait_for_app(&mut shell, &mut buffers), own_look);
+    shell.activate_view(1);
+    click_edit_colors(&mut shell, &mut buffers);
+    assert!(shell.tab().active_view == 2 && shell.view(2).is_themes_page());
+
+    // The undo puts the editor back in the mode for nak, so «Same as nak» gives both apps the theme of the live one
+    fs::write(&files.paths[1], pack_guest("counter", &TEST_KEY)).unwrap();
+    let other = View::open_file(&files.paths[1], ROOT_ROUTE, &build_idle_client());
+    shell.load_into_view(2, other, HistoryWrite::Push, 1280, 800);
+    wait_until(&mut shell, &mut buffers, 2, "Counter", |text| text == "Counter");
+    click_draft_control(
+        &mut shell,
+        &mut buffers,
+        SettingsAction::SetAppTheme(AppTheme::SameAsNak),
+    );
+    open_through_bar(&mut shell, "about:themes");
+    buffers.draw(&mut shell);
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::StartDraft(&LIGHT));
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::SetDraftForNak(true));
+    shell.activate_view(2);
+    click_edit_colors(&mut shell, &mut buffers);
+    let settle = |shell: &mut Shell, buffers: &mut FrameBuffers| {
+        buffers.draw(shell);
+        while wait_for_arrivals(shell) {
+            buffers.draw(shell);
+        }
+        [1, 2].map(|index| shell.view(index).background_color().unwrap())
+    };
+    assert_eq!(settle(&mut shell, &mut buffers), [SLATE.palette.bg, LIGHT.palette.bg]);
+    assert!(has_line(&shell));
+    assert!(shell.step_history(false));
+    assert_eq!(settle(&mut shell, &mut buffers), [LIGHT.palette.bg; 2]);
+    assert!(has_line(&shell));
 }
 
 // Catches an entry of the page menu that is there while the choice is off, an exception that does not reach the open
@@ -597,7 +714,7 @@ fn a_color_dragged_or_typed_in_the_editor_shows_in_the_preview_at_once_and_on_th
     buffers.draw(&mut shell);
     assert_eq!(count_rows(&shell), THEME_SLOTS);
     assert_eq!(read_draft_row(shell.view(0), bg_slot).text, "#102030");
-    assert_eq!(read_bar_and_page(&shell)[0], 0x1020_30FF);
+    assert_eq!(read_bar_and_page(&shell)[0], stepped);
     click_draft_control(&mut shell, &mut buffers, SettingsAction::SetDraftForNak(false));
     click_view_element(&mut shell, &mut buffers, bg_field);
     replace_focused_text(&mut shell, "#12");
@@ -983,7 +1100,7 @@ fn a_changed_theme_gets_a_draft_card_and_file_that_the_next_run_reads_until_its_
     let slate_file = drafts_dir.join("slate.theme");
     let light_file = drafts_dir.join("light.theme");
     let accent = SLATE.palette.accent;
-    let [bg_slot, text_slot] = ["bg", "text"].map(find_slot);
+    let [bg_slot, text_slot, bar_slot] = ["bg", "text", "bar"].map(find_slot);
     let type_bg = |shell: &mut Shell, buffers: &mut FrameBuffers, text: &str| type_color(shell, buffers, bg_slot, text);
     let read_color = |shell: &Shell, slot: usize| read_draft_row(shell.view(0), slot).text;
     let read_name = |shell: &Shell| {
@@ -1013,9 +1130,18 @@ fn a_changed_theme_gets_a_draft_card_and_file_that_the_next_run_reads_until_its_
             .unwrap()
             .starts_with("name=Slate copy\nbg=#101820\n")
     );
-    click_draft_control(&mut shell, &mut buffers, SettingsAction::OpenDraft(SLATE.id));
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::SetDraftForNak(true));
     assert_eq!(read_color(&shell, bg_slot), "#101820");
     assert!(!has_start_ring(&shell, &SLATE) && read_draft_card(&shell, SLATE.id).unwrap().has_ring);
+
+    // The mode for an app leaves out the bar of Ember, which is no change of the theme
+    let ember = shell.settings.find_theme("ember").unwrap();
+    click_draft_control(&mut shell, &mut buffers, SettingsAction::StartDraft(ember));
+    for is_for_nak in [false, true] {
+        click_draft_control(&mut shell, &mut buffers, SettingsAction::SetDraftForNak(is_for_nak));
+        assert!(read_draft_card(&shell, ember.id).is_none());
+    }
+    assert_eq!(read_color(&shell, bar_slot), format_color(ember.bar));
 
     click_draft_control(&mut shell, &mut buffers, SettingsAction::StartDraft(&LIGHT));
     let square = find_picker_part(&shell, COLOR_FIELD_SQUARE).unwrap();
@@ -1034,8 +1160,20 @@ fn a_changed_theme_gets_a_draft_card_and_file_that_the_next_run_reads_until_its_
     type_bg(&mut shell, &mut buffers, &format_bg(&LIGHT));
     assert!(read_draft_card(&shell, LIGHT.id).is_none() && !light_file.exists());
     type_bg(&mut shell, &mut buffers, "#F0F0F0");
+    // The draft of Light for an app starts from the one for nak and leaves it as it is, across the undo of its steps
+    // too
+    type_color(&mut shell, &mut buffers, bar_slot, "#405060");
+    let nak_file = fs::read_to_string(&light_file).unwrap();
     click_draft_control(&mut shell, &mut buffers, SettingsAction::SetDraftForNak(false));
+    type_bg(&mut shell, &mut buffers, "#E0E0E0");
     type_into(&mut shell, &mut buffers, DRAFT_NAME, "Paper");
+    shell.focus_field(0, 0);
+    for (is_redo, has_palette_file) in [(false, true), (false, false), (true, true), (true, true)] {
+        assert!(shell.step_history(is_redo));
+        assert_eq!(drafts_dir.join("light.palette.theme").exists(), has_palette_file);
+        assert_eq!(fs::read_to_string(&light_file).unwrap(), nak_file);
+    }
+    buffers.draw(&mut shell);
     click_draft_control(&mut shell, &mut buffers, SettingsAction::StartDraft(&SLATE));
     assert_eq!(read_name(&shell), "Slate copy");
     // A draft file that a person cut short still comes back, with the colors of its theme where it has none
@@ -1052,14 +1190,22 @@ fn a_changed_theme_gets_a_draft_card_and_file_that_the_next_run_reads_until_its_
     assert_eq!(read_color(&next_run, bg_slot), "#101820");
     // The editor opens on the stored draft of the picked theme, and the window has its colors in the first frame
     assert_eq!(next_run.settings.theme().palette.bg, 0x1018_20FF);
+    click_draft_control(&mut next_run, &mut buffers, SettingsAction::OpenDraft(LIGHT.id));
+    assert_eq!(
+        [bg_slot, bar_slot].map(|slot| read_color(&next_run, slot)),
+        ["#F0F0F0", "#405060"]
+    );
     // The picked row is one of the six of nak, which the palette mode of the Light draft does not show
     click_draft_control(
         &mut next_run,
         &mut buffers,
         SettingsAction::PickDraftColor(THEME_SLOTS - 1),
     );
-    click_draft_control(&mut next_run, &mut buffers, SettingsAction::OpenDraft(LIGHT.id));
-    assert_eq!(read_name(&next_run), "Paper");
+    click_draft_control(&mut next_run, &mut buffers, SettingsAction::SetDraftForNak(false));
+    assert_eq!(
+        (read_name(&next_run).as_str(), read_color(&next_run, bg_slot).as_str()),
+        ("Paper", "#E0E0E0")
+    );
     let fields = next_run.view(0).solver().elements().iter();
     assert_eq!(
         { fields }.filter(|field| find_draft_field(field.id).is_some()).count(),
@@ -1067,6 +1213,7 @@ fn a_changed_theme_gets_a_draft_card_and_file_that_the_next_run_reads_until_its_
     );
     assert!((0..PALETTE_SLOTS).any(|slot| read_draft_row(next_run.view(0), slot).border == accent));
 
+    click_draft_control(&mut next_run, &mut buffers, SettingsAction::SetDraftForNak(true));
     click_draft_control(&mut next_run, &mut buffers, SettingsAction::OpenDraft("mocha"));
     let mocha = next_run.settings.find_theme("mocha").unwrap();
     let mocha_text = format!("#{:06X}", mocha.palette.text >> 8);
@@ -1074,6 +1221,7 @@ fn a_changed_theme_gets_a_draft_card_and_file_that_the_next_run_reads_until_its_
     assert_eq!(read_bg_and_text(&next_run), ["#202020".to_owned(), mocha_text.clone()]);
     click_draft_control(&mut next_run, &mut buffers, SettingsAction::DeleteDraft(LIGHT.id));
     assert!(read_draft_card(&next_run, LIGHT.id).is_none() && !light_file.exists());
+    assert!(drafts_dir.join("light.palette.theme").exists());
     assert_eq!(read_bg_and_text(&next_run), ["#202020".to_owned(), mocha_text]);
     assert!(read_draft_card(&next_run, "mocha").unwrap().has_ring);
 
@@ -1552,9 +1700,9 @@ fn the_pointer_on_a_part_of_the_preview_lights_the_rows_of_its_colors_and_a_row_
     let lit = list_lit_rows(&shell);
     assert!(lit.contains(&text_slot) && !lit.contains(&tab_slot), "{lit:?}");
     point_at(&mut shell, &mut buffers, DRAFT_PANE_ACTIVE_TAB);
-    assert!(list_ringed_parts(&shell).is_empty() && shell.has_new_draft_lit);
+    assert!(list_ringed_parts(&shell).is_empty() && shell.has_rebuilt_editor);
     buffers.draw(&mut shell);
-    assert!(!shell.has_new_draft_lit);
+    assert!(!shell.has_rebuilt_editor);
 
     // The edge of the pane beside the tabs has no part over it, so the pointer is on the pane itself
     let [_, tabs_y] = bring_view_element_into_view(&mut shell, &mut buffers, DRAFT_PANE_TABS, [1280, 800]);
@@ -1730,6 +1878,15 @@ fn open_app_menu(shell: &mut Shell, buffers: &mut FrameBuffers) -> Option<[i32; 
     Some([rect.x + rect.w / 2, rect.y + rect.h / 2])
 }
 
+// Opens the Elements tab of DevTools and clicks «Edit colors»
+fn click_edit_colors(shell: &mut Shell, buffers: &mut FrameBuffers) {
+    shell.devtools.visible = true;
+    shell.devtools.tab = DevToolsTab::Elements;
+    buffers.draw(shell);
+    let button = find_shell_rect(shell, EDIT_APP_COLORS).expect("the tab has the button");
+    click_at(shell, buffers, button.x + button.w / 2, button.y + button.h / 2);
+}
+
 fn write_theme_file(dir: &TempDir, name: &str, bytes: &[u8]) {
     let themes = dir.path.join(THEMES_DIR_NAME);
     fs::create_dir_all(&themes).unwrap();
@@ -1860,8 +2017,9 @@ fn read_theme_card(view: &View, ids: &ThemeCardIds, theme: &Theme) -> ThemeCard 
 
 // The card of the stored draft that started from the theme `start_id`
 fn read_draft_card(shell: &Shell, start_id: &str) -> Option<ThemeCard> {
-    let drafts = shell.settings.stored_drafts.iter();
-    let place = { drafts }.position(|stored| stored.start_id == start_id)?;
+    let is_for_nak = shell.settings.is_draft_for_nak();
+    let mut drafts = shell.settings.stored_drafts.iter();
+    let place = drafts.position(|stored| stored.start_id == start_id && stored.is_for_nak == is_for_nak)?;
     Some(read_card(shell.view(0), item_id(DRAFT_CARD_ID_NAME, place as u32)))
 }
 

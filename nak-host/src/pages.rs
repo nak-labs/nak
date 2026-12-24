@@ -260,6 +260,10 @@ const DRAFT_FOR_NAK: u64 = id("themes_for_nak");
 const DRAFT_FOR_APP: u64 = id("themes_for_app");
 const DRAFT_SAVE: u64 = id("themes_save");
 const DRAFT_COPY: u64 = id("themes_copy");
+const DRAFT_PASTE: u64 = id("themes_paste");
+const LIVE_APP_STOP: u64 = id("themes_live_stop");
+const LIVE_APP_RESUME: u64 = id("themes_live_resume");
+const LIVE_APP_COPY_CALL: u64 = id("themes_live_copy_call");
 const DRAFT_OVERWRITE: u64 = id("themes_overwrite");
 const DRAFT_REPLACE_BACKDROP: u64 = id("themes_replace_backdrop");
 const DRAFT_REPLACE: u64 = id("themes_replace");
@@ -284,6 +288,8 @@ const DRAFT_PROGRESS_PERMILLE: u16 = 600;
 const DRAFT_STATE_WIDTH: u16 = 150;
 const DRAFT_CARD_PADDING: u16 = 12;
 const DRAFT_LIST: u64 = id("themes_list");
+const UNREAD_PALETTE_LINE: &str = "This app does not read user_palette(), so these colors are an approximation. \
+                                   Call frame.user_palette() in render for exact colors.";
 // The colors each part of the preview draws with, as keys of `Theme::list_colors`. The place of a part here is the
 // number of its id, and the last one is the pane under the parts
 const DRAFT_PARTS: [&[&str]; 33] = [
@@ -1784,7 +1790,8 @@ fn build_themes<'p>(ui: &mut Ui<'p, &mut LayoutSolver>, settings: &'p SettingsSt
     let edited = settings.find_edited_draft();
     let theme: &'p Theme = edited.map_or(settings.theme(), |edited| &edited.theme);
     let picked = draft.map_or(0, |draft| draft.picked);
-    let is_for_nak = edited.is_none_or(|edited| edited.is_for_nak);
+    let is_for_nak = settings.is_draft_for_nak();
+    let live = settings.live_app.as_ref();
     let typed = draft.and_then(|draft| draft.typed.as_deref());
     let colors = theme.list_colors();
     let low_contrasts = theme.find_low_contrasts();
@@ -1795,6 +1802,22 @@ fn build_themes<'p>(ui: &mut Ui<'p, &mut LayoutSolver>, settings: &'p SettingsSt
     let row_count = if is_for_nak { THEME_SLOTS } else { PALETTE_SLOTS };
     let overwritten = settings.find_overwritten_theme();
     let content = |ui: &mut Ui<'p, &mut LayoutSolver>| {
+        if let Some(live) = live {
+            let line = format_args!("Your changes show live in {}", live.name);
+            ui.banner(Tone::Info, line, |ui| {
+                ui.button(LIVE_APP_STOP, "Stop", Variant::Secondary)
+            });
+            if live.is_translated {
+                ui.banner(Tone::Warning, UNREAD_PALETTE_LINE, |ui| {
+                    ui.button(LIVE_APP_COPY_CALL, "Copy code", Variant::Secondary);
+                });
+            }
+        } else if let Some(app) = &settings.stopped_app {
+            let line = format_args!("Live colors are off in {}", app.name);
+            ui.banner(Tone::Info, line, |ui| {
+                ui.button(LIVE_APP_RESUME, "Turn on", Variant::Secondary)
+            });
+        }
         ui.container(Style::new().expand_w().gap(HEADING_GAP), |ui| {
             ui.text(Style::new().font_size(LABEL_FONT_PX), "Start from");
             ui.row(Style::new().wrap().expand_w().gap(CONTROL_GAP), |ui| {
@@ -1811,15 +1834,18 @@ fn build_themes<'p>(ui: &mut Ui<'p, &mut LayoutSolver>, settings: &'p SettingsSt
             (DRAFT_FOR_NAK, "Theme for nak", true),
             (DRAFT_FOR_APP, "Palette for an app", false),
         ];
-        write_choices(
-            ui,
-            &modes.map(|(id, label, for_nak)| Choice {
-                id,
-                label,
-                tooltip: None,
-                is_selected: for_nak == is_for_nak,
-            }),
-        );
+        // Undo past "Edit colors" returns to `nak` mode, so show the mode toggle to let the user switch back.
+        if live.is_none() || is_for_nak {
+            write_choices(
+                ui,
+                &modes.map(|(id, label, for_nak)| Choice {
+                    id,
+                    label,
+                    tooltip: None,
+                    is_selected: for_nak == is_for_nak,
+                }),
+            );
+        }
         ui.container(Style::new().expand_w().gap(CONTROL_GAP), |ui| {
             ui.row(Style::new().wrap().center_cross().expand_w().gap(CONTROL_GAP), |ui| {
                 let copy_name;
@@ -1843,6 +1869,9 @@ fn build_themes<'p>(ui: &mut Ui<'p, &mut LayoutSolver>, settings: &'p SettingsSt
                 }
                 let copy = if is_for_nak { "Copy file text" } else { "Copy Rust code" };
                 ui.button(DRAFT_COPY, copy, Variant::Secondary);
+                if !is_for_nak {
+                    ui.button(DRAFT_PASTE, "Paste Rust code", Variant::Secondary);
+                }
             });
             // The line keeps its height with no message, so a Save moves no row under it
             let message = draft.and_then(|draft| draft.message.as_ref());
@@ -1894,6 +1923,9 @@ fn build_themes<'p>(ui: &mut Ui<'p, &mut LayoutSolver>, settings: &'p SettingsSt
                     ui.host_color_surface(picker, picked_rgba, !OPAQUE_KEYS.contains(&picked_key));
                 });
             });
+            if live.is_some() {
+                return;
+            }
             let pane = Style::new().expand_w().gap(CONTROL_GAP).sticky_y();
             ui.container(pane, |ui| {
                 let lit_key = match settings.draft_lit {
@@ -2208,7 +2240,8 @@ fn find_app_card_id(values: &Settings) -> &'static str {
 
 // A card shows the page, the panel, the button, the link and the text of its theme, with the ring on the card of
 // `picked_id`. The Gray card stands for Gray or the variation `picked_id` names, and has a dot for each of the four.
-// A draft of `drafts` has its card after the card of the theme it started from, and takes the ring from that card
+// A draft of `drafts` in the mode of the editor has its card after the card of the theme it started from, and takes the
+// ring from that card
 fn write_theme_cards(
     ui: &mut Ui<&mut LayoutSolver>,
     ids: &ThemeCardIds,
@@ -2255,7 +2288,7 @@ fn write_theme_cards(
         });
         for (place, stored) in (0..).zip(drafts) {
             let start = find_card_theme(theme, stored.start_id);
-            if start.id != stored.start_id {
+            if start.id != stored.start_id || stored.is_for_nak != settings.is_draft_for_nak() {
                 continue;
             }
             let card = item_id(DRAFT_CARD_ID_NAME, place);
@@ -2324,7 +2357,7 @@ fn find_clicked_theme(
 
 fn find_draft_action(id: u64, settings: &SettingsState) -> Option<SettingsAction> {
     let draft = settings.theme_draft.as_ref();
-    let is_for_nak = (settings.find_edited_draft()).is_none_or(|edited| edited.is_for_nak);
+    let is_for_nak = settings.is_draft_for_nak();
     let is_replacing = draft.is_some_and(|draft| draft.replacing.is_some());
     let find_stored_draft = |id_name: &str| settings.stored_drafts.get(item_index(id, id_name)? as usize);
     if let Some(stored) = find_stored_draft(DRAFT_DELETE_ID_NAME) {
@@ -2350,6 +2383,10 @@ fn find_draft_action(id: u64, settings: &SettingsState) -> Option<SettingsAction
         DRAFT_REPLACE => is_replacing.then_some(SettingsAction::ConfirmReplace),
         DRAFT_REPLACE_BACKDROP | DRAFT_REPLACE_CANCEL => is_replacing.then_some(SettingsAction::CancelReplace),
         DRAFT_COPY => Some(SettingsAction::CopyDraft),
+        DRAFT_PASTE => Some(SettingsAction::PasteDraft),
+        LIVE_APP_STOP => Some(SettingsAction::StopLiveApp),
+        LIVE_APP_RESUME => Some(SettingsAction::ResumeLiveApp),
+        LIVE_APP_COPY_CALL => Some(SettingsAction::CopyPaletteCall),
         _ => None,
     }
 }

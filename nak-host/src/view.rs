@@ -45,7 +45,7 @@ use crate::scroll::{
     HORIZONTAL, SCROLL_AXIS_BITS, SCROLL_BITS, SavedScroll, ScrollStates, ScrollTarget, ScrollThumb, Scrollbar,
     VERTICAL, calculate_glide_start,
 };
-use crate::settings::SettingsState;
+use crate::settings::{LiveApp, SettingsState};
 use crate::symbols::{FaultLookup, FrameSymbol, find_fault_symbols, read_fault_symbols};
 use crate::text_edit::{TextEdit, TextUnit};
 use crate::theme::Theme;
@@ -1075,6 +1075,17 @@ impl View {
             Some(_) => self.source.format_console_label(),
             None => Cow::Borrowed(LOCAL_VIEWER_NAME),
         }
+    }
+
+    /// Whether the on-screen frame called `user_palette()`, or `None` if this View shows a different app or theme than
+    /// `live`.
+    // @PERF Compare the theme first so non-live Views skip computing an app id each frame.
+    pub fn find_palette_read(&self, live: &LiveApp) -> Option<bool> {
+        let shows_live = live.theme.is_some()
+            && self.is_running()
+            && self.drawn_app_theme == live.theme
+            && self.calculate_app_color_id().as_ref() == Some(&live.id);
+        shows_live.then_some(self.solver.output_flags() & FRAME_OUTPUT_USER_PALETTE != 0)
     }
 
     /// Publisher key shown in the window chrome, returning `None` for the embedded viewer (`LOCAL_VIEWER_KEY`).

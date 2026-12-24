@@ -50,6 +50,7 @@ pub(super) const DEVTOOLS_TABS: [DevToolsTab; 5] = [
 ];
 pub(super) const PRESENT_MODE: u64 = id("present_mode");
 pub(super) const ENGINE: u64 = id("engine");
+pub(super) const EDIT_APP_COLORS: u64 = id("edit_app_colors");
 pub(super) const DEVTOOLS_LEFT_EDGE: u64 = id("devtools_left_edge");
 pub(super) const DEVTOOLS_TOP_EDGE: u64 = id("devtools_top_edge");
 pub(super) const DEVTOOLS_CORNER: u64 = id("devtools_corner");
@@ -375,6 +376,7 @@ pub(super) fn write_devtools(
     devtools: &DevTools,
     tab: &Tab,
     inspected: Option<InspectedElement>,
+    edits_app_colors: bool,
     size: [u16; 2],
     highlighted_id: u64,
     default_zoom_pct: u16,
@@ -419,6 +421,10 @@ pub(super) fn write_devtools(
         ui.container(Style::new().expand_w().gap(DEVTOOLS_ROW_GAP), |ui| match current {
             DevToolsTab::Performance => write_performance_rows(ui, devtools, tab.active_view()),
             DevToolsTab::Elements => {
+                if edits_app_colors {
+                    write_button_row(ui, "app colors", EDIT_APP_COLORS, "Edit colors");
+                    ui.element(Style::new().expand_w().h(1).bg(ui.palette.border));
+                }
                 write_elements_rows(ui, tab, inspected, default_zoom_pct);
             }
             DevToolsTab::Memory => write_memory_rows(ui, tab.active_view()),
@@ -1447,6 +1453,7 @@ mod tests {
                     &devtools,
                     &tab,
                     None,
+                    true,
                     size,
                     0,
                     DEFAULT_ZOOM_PCT,
@@ -1627,6 +1634,7 @@ mod tests {
                     &devtools,
                     &tab,
                     inspected,
+                    true,
                     shown,
                     0,
                     DEFAULT_ZOOM_PCT,
@@ -1733,6 +1741,7 @@ mod tests {
                 devtools,
                 tab,
                 inspected,
+                true,
                 size,
                 0,
                 DEFAULT_ZOOM_PCT,
