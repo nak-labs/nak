@@ -11,6 +11,8 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::io;
 use std::iter;
+#[cfg(target_arch = "x86_64")]
+use std::sync::{Arc, OnceLock};
 
 use sha2::{Digest, Sha256};
 
@@ -76,6 +78,8 @@ const SAMPLE_MIN_GAIN_PERCENT: u64 = 5;
 pub const MAX_FRAME_INSTRUCTIONS: u32 = 160_000_000;
 
 static IS_INTERPRETER_REQUESTED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_arch = "x86_64")]
+static VIEWER_CODE: OnceLock<Option<Arc<jit::NativeCode>>> = OnceLock::new();
 
 /// Load-time rejection reasons for an untrusted `.nak` image.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -254,7 +258,7 @@ pub struct NakInstance {
     cpu              : Cpu,
     mem              : MmuSandbox,
     #[cfg(target_arch = "x86_64")]
-    native           : Option<jit::NativeCode>,
+    native           : Option<Arc<jit::NativeCode>>,
     #[cfg(target_arch = "x86_64")]
     sampler          : Sampler,
     is_jit_chosen    : bool,
@@ -436,7 +440,7 @@ impl NakInstance {
             if let Some(ranking) = self.sampler.pending_ranking.take()
                 && let Ok(code) = native.rebuild(self.cpu.code_words(), self.mem.layout.entry_pc, &ranking)
             {
-                *native = code;
+                *native = Arc::new(code);
             }
             let sampler = &mut self.sampler;
             if sampler.sleep_remaining > 0 {
@@ -529,13 +533,23 @@ impl NakInstance {
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn translate(image: &VerifiedNak<'_>) -> Option<jit::NativeCode> {
+    fn translate(image: &VerifiedNak<'_>) -> Option<Arc<jit::NativeCode>> {
         if IS_INTERPRETER_REQUESTED.load(Ordering::Relaxed) {
             return None;
         }
-        jit::NativeCode::new(image)
-            .inspect_err(|error| eprintln!("nak: the JIT is off for this guest: {error}"))
-            .ok()
+        let build = || {
+            jit::NativeCode::new(image)
+                .inspect_err(|error| eprintln!("nak: the JIT is off for this guest: {error}"))
+                .ok()
+                .map(Arc::new)
+        };
+        // @SECURITY `verify_nak` refuses every app with this key, so the image is the viewer inside nak, and its pages
+        // share one translation
+        if image.identity == PublisherIdentity::unrotated(LOCAL_VIEWER_KEY) {
+            VIEWER_CODE.get_or_init(build).clone()
+        } else {
+            build()
+        }
     }
 }
 

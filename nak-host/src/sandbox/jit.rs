@@ -74,6 +74,10 @@ pub(super) struct NativeCode {
 // over the code with its fault state
 unsafe impl Send for NativeCode {}
 
+// @SAFETY A run only reads the region, whose pages take no writes after `build_from_words`, and keeps its state in the
+// registers, the fuel and the Arena that its caller hands over and in the thread locals of its thread
+unsafe impl Sync for NativeCode {}
+
 impl NativeCode {
     pub(super) fn new(image: &VerifiedNak<'_>) -> io::Result<Self> {
         Self::build(image, rank_registers)
