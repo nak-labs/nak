@@ -57,6 +57,8 @@ pub struct PageFind {
     pub matches_case : bool,
     matcher          : Option<Matcher>,
     matches          : Vec<TextMatch>,
+    /// The parts the last search left out, since a narrow View or a closed layer hid them.
+    hidden           : Vec<u32>,
     active           : usize,
     /// Where the person was reading, which the first match of a new query comes after. `None` until the next solve
     /// finds it.
@@ -174,8 +176,10 @@ impl LayoutSolver {
             return;
         };
         let steps = mem::take(&mut find.pending_steps);
-        if find.is_stale {
+        let hidden = self.collect_hidden_parts();
+        if find.is_stale || find.hidden != hidden {
             find.is_stale = false;
+            find.hidden = hidden;
             let start = find.start.unwrap_or_else(|| self.find_reading_start(metrics));
             let old = find.matches.get(find.active).copied();
             self.collect_matches(&mut find);
@@ -313,6 +317,13 @@ impl LayoutSolver {
         }
         find.shown_rect = shown_rect;
         self.page_find = Some(find);
+    }
+
+    fn collect_hidden_parts(&self) -> Vec<u32> {
+        let layers = (self.frame.top_layers.iter())
+            .filter(|layer| !layer.is_hover && self.is_layer_hidden(layer.index as usize))
+            .map(|layer| layer.index);
+        (self.compact.hidden.iter().copied()).chain(layers).collect()
     }
 
     fn collect_matches(&self, find: &mut PageFind) {

@@ -7016,6 +7016,25 @@ fn the_matches_past_the_cut_share_one_box_and_an_empty_frame_has_none() {
     assert!(find.count() == 0 && find.shown_rect().is_none() && !find.awaits_solve());
 }
 
+// Catches a match that stays in the list after a narrow View hides its part, and one that is missing once the part shows
+// again
+#[test]
+fn a_new_width_searches_again_when_it_hides_or_shows_a_part() {
+    let mut solver = LayoutSolver::new();
+    let mut ui = solver.begin_host_frame(0);
+    let cell = Style::new().w(100).h(16);
+    ui.container(Style::new().row(), |ui| {
+        ui.text(cell, "row");
+        ui.text(cell.optional(), "row");
+    });
+    solver.open_find("row".to_owned(), false, None);
+    let counts = [300, 150, 300].map(|width| {
+        solve_at(&mut solver, width, 0);
+        solver.page_find().unwrap().count()
+    });
+    assert_eq!(counts, [2, 1, 2]);
+}
+
 // Catches a press on `…` that lands on a hidden character under it, a selection of hidden bytes that leaves `…` unmarked,
 // and a copy that keeps only the drawn characters.
 #[test]

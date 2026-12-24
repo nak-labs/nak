@@ -2578,6 +2578,9 @@ impl LayoutSolver {
         // reaches Pass 1 only through a length of the View that `resolve_view_lengths` writes into an element first
         let measure_key = [viewport_width, viewport_height];
         let mut runs_pass1 = self.intrinsic.len() != n || was_composed || self.composed.is_some();
+        if runs_pass1 && let Some(find) = &mut self.page_find {
+            find.mark_stale();
+        }
         // @INVARIANT A solve that runs Pass 2 starts from the frame with every compaction of the solve before undone, so the
         // lengths of the View, Pass 1 and Pass 2 read the elements and the nodes as the guest wrote them
         if (runs_pass1 || self.measure_key != Some(measure_key)) && self.compact.is_dirty() {
@@ -2627,9 +2630,6 @@ impl LayoutSolver {
             }
             self.measure_key = Some(measure_key);
             self.place_key = None;
-            if let Some(find) = &mut self.page_find {
-                find.mark_stale();
-            }
         }
         let place_key = PlaceKey {
             view_rect,
