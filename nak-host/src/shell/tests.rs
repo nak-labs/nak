@@ -3757,8 +3757,9 @@ fn showcase_fields_hand_every_edit_and_enter_to_the_guest_before_the_focus_moves
     buffers.draw(&mut shell);
     assert_eq!(read_view_text(&shell, first), "hé");
     let context = shell.view(0).read_guest_frame_context();
+    let text_flags = FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED;
     assert_eq!(
-        (context.focused_id, context.input_flags),
+        (context.focused_id, context.input_flags & text_flags),
         (first, FRAME_INPUT_TEXT_EDITED)
     );
 
@@ -5966,7 +5967,7 @@ fn a_guest_that_drops_the_capture_gets_one_frame_that_ends_it_with_its_keys_let_
     assert!(shell.capture().is_none() && shell.has_redraw_request());
     buffers.draw(&mut shell);
     let context = shell.view(0).read_guest_frame_context();
-    assert_eq!(context.input_flags, 0);
+    assert_eq!(context.input_flags & FRAME_INPUT_HAS_CAPTURE, 0);
     assert_eq!(context.scancodes_down, [0; 4]);
     let kinds: Vec<_> = (shell.view(0).read_guest_events().iter())
         .map(|sent| sent.event.kind)
@@ -6792,7 +6793,7 @@ fn a_hide_sends_one_hidden_frame_with_the_key_release_and_the_environment_flags_
     wait_for_arrivals(&mut shell);
     let hidden = &shell.tabs[0].views[0];
     let context = hidden.read_guest_frame_context();
-    assert_eq!(context.input_flags, FRAME_INPUT_HIDDEN);
+    assert_ne!(context.input_flags & FRAME_INPUT_HIDDEN, 0);
     assert_eq!(context.scancodes_down, [0; 4]);
     assert_eq!(context.env_flags & ENV_HIGH_CONTRAST, ENV_HIGH_CONTRAST);
     let kinds: Vec<_> = (hidden.read_guest_events().iter())
@@ -6822,7 +6823,7 @@ fn the_clock_guest_names_its_hidden_tab_with_the_time_and_keeps_its_timer() {
     shell.advance_deadlines(Instant::now());
     wait_for_arrivals(&mut shell);
     let hidden = &shell.tabs[0].views[0];
-    assert_eq!(hidden.read_guest_frame_context().input_flags, FRAME_INPUT_HIDDEN);
+    assert_ne!(hidden.read_guest_frame_context().input_flags & FRAME_INPUT_HIDDEN, 0);
     assert!(is_time(&hidden.format_title()));
     assert!(hidden.calculate_hidden_due_at_us(0).is_some());
     assert!(shell.find_next_deadline().is_some());
@@ -6861,7 +6862,7 @@ fn a_view_that_hides_with_its_job_out_or_stored_takes_the_job_and_sends_its_hidd
     shell.advance_deadlines(Instant::now());
     wait_for_arrivals(&mut shell);
     let hidden = &shell.tabs[0].views[0];
-    assert_eq!(hidden.read_guest_frame_context().input_flags, FRAME_INPUT_HIDDEN);
+    assert_ne!(hidden.read_guest_frame_context().input_flags & FRAME_INPUT_HIDDEN, 0);
 }
 
 // Catches a View loaded into a tab in the background that lets go of the keys the active guest holds, a View opened while the
@@ -13008,7 +13009,7 @@ impl FrameBuffers {
 
 #[derive(Debug, Default, PartialEq)]
 struct ShownInput {
-    input_flags: u32,
+    has_capture: bool,
     scancodes: [u64; 2],
     buttons: u8,
 }
@@ -13017,7 +13018,7 @@ impl ShownInput {
     fn new_captured(scancodes: &[u8], buttons: u8) -> Self {
         let [low, high, ..] = scancode_bits(scancodes);
         Self {
-            input_flags: FRAME_INPUT_HAS_CAPTURE,
+            has_capture: true,
             scancodes: [low, high],
             buttons,
         }
@@ -13841,7 +13842,7 @@ fn read_shown_input(view: &View) -> ShownInput {
     let read_hex = |word: &str| u64::from_str_radix(word.trim_start_matches("0x"), 16).unwrap();
     assert_eq!([words[0], words[2], words[5]], ["input_flags", "scancodes", "buttons"]);
     ShownInput {
-        input_flags: read_hex(words[1]) as u32,
+        has_capture: read_hex(words[1]) as u32 & FRAME_INPUT_HAS_CAPTURE != 0,
         scancodes: [read_hex(words[3]), read_hex(words[4])],
         buttons: read_hex(words[6]) as u8,
     }

@@ -344,6 +344,7 @@ pub struct Ui<'p, S> {
     redraw_at_us         : u64,
     wake_at_us           : u64,
     capture_requested    : bool,
+    search_requested     : bool,
     hover_wake_requested : bool,
 
     hover_ids            : [u64; FRAME_HOVER_IDS],
@@ -385,6 +386,7 @@ impl<'p, S: ElementSink> Ui<'p, S> {
             redraw_at_us: 0,
             wake_at_us: 0,
             capture_requested: false,
+            search_requested: false,
             hover_wake_requested: false,
             hover_ids: frame.hover_ids.map(clear_disabled),
             pressed_id: frame.pressed_id,
@@ -1674,6 +1676,26 @@ impl<'p, S: ElementSink> Ui<'p, S> {
         self.capture_requested
     }
 
+    /// Takes `Ctrl+F` for the app's search, returning `true` in the frame where the user pressed it. Call it in every
+    /// frame that has a search. `Ctrl+Shift+F` and **Find in page** in the right-click menu still open the `nak` find
+    /// bar in every app.
+    ///
+    /// ```ignore
+    /// if ui.request_search() {
+    ///     ui.request_focus(SEARCH);
+    /// }
+    /// ```
+    pub fn request_search(&mut self) -> bool {
+        self.search_requested = true;
+        self.sink.is_search_pressed()
+    }
+
+    /// Whether this frame called `request_search`.
+    #[doc(hidden)]
+    pub fn has_requested_search(&self) -> bool {
+        self.search_requested
+    }
+
     /// The Host moves the focus to the text input `id` of this frame in the active View, when neither the address bar
     /// nor the capture holds the keys. An id that names no text input of the frame moves nothing.
     /// The caret goes after the last character with nothing selected, so typing adds to the text. Tab into a field
@@ -2452,6 +2474,11 @@ pub trait ElementSink: TextSink {
     /// The value of the `EVENT_VALUE_CHANGED` of this frame for the control `id`, or `None` when the frame has none.
     fn find_changed_value(&self, _id: u64) -> Option<u32> {
         None
+    }
+
+    /// Whether this frame's events include a `Ctrl+F` press.
+    fn is_search_pressed(&self) -> bool {
+        false
     }
 
     /// Appends `sqe` to the frame's submission queue and returns `true` if queued. Sinks without a guest request queue

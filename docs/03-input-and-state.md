@@ -57,6 +57,18 @@ Add `Style::draggable()` (or use `ui.resize_edge_x`, `ui.resize_edge_y`, `ui.res
 
 Games and interactive canvases call `ui.request_capture()` so clicking the pane (or pressing `Enter` when no control is focused) locks and forwards raw keyboard, mouse motion, wheel, and text events to the guest. Holding `Esc` releases capture back to the Host. Read held keys with `frame.is_scancode_down(key::W)` and drain motion, wheel, and committed text from `frame.events()`.
 
+## App Search
+
+`nak` searches every page and app with `Ctrl+F`, so most apps do not need their own search. An app whose data lives on a server, such as a mailbox or a database table, can take `Ctrl+F` for its own search field. Call `ui.request_search()` in every frame where the app wants the key, and it returns `true` in the frame where the user pressed `Ctrl+F` on any keyboard layout.
+
+```rust
+if ui.request_search() {
+    ui.request_focus(SEARCH);
+}
+```
+
+`Ctrl+Shift+F` and **Find in page** in the right-click menu still open the `nak` find bar in every app.
+
 ## Layout and Scroll Watches
 
 Attach `Style::watch_size_and_visibility()` or `Style::watch_scroll()` to an element with a unique ID when the guest must react to laid-out device pixel sizes, visibility, or scroll offsets (for example, sizing a pixel canvas to its box or loading the next page of an infinite list). Read the result on subsequent frames via `frame.find_watch(ID)`. Watch entries are capped at `frame_arena_size / 512` per frame (128 on a 64 KiB arena, up to 32,768 on a 16 MiB arena), and exceeding the limit rejects the frame (`InvalidWatch`).

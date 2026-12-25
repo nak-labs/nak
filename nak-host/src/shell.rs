@@ -88,7 +88,7 @@ use nak_abi::frame::{
 };
 use nak_abi::nak_file::NAK_FILE_SUFFIX;
 use nak_ui::{Style, id, item_id, item_index};
-use shortcuts::{ShellAction, find_shortcut_action, find_shortcut_label, is_letter_key};
+use shortcuts::{FIND_IN_APP_LABEL, ShellAction, find_shortcut_action, find_shortcut_label, is_letter_key};
 pub(crate) use tab::MAX_VIEWS;
 use tab::{OpenError, Tab};
 use ui::{
@@ -1962,8 +1962,9 @@ impl Shell {
             self.view_mut(self.tab().active_view).clear_scroll_target();
             return self.apply_scroll_key(&event.logical_key, Instant::now());
         }
+        let opens_app_search = is_shortcut && is_letter_key(event, "f", KeyCode::KeyF) && self.passes_search_to_app();
         let holds_keys = self.bar_edit().is_some() || self.active_view().input.field_edit.is_some();
-        if holds_keys {
+        if holds_keys && !opens_app_search {
             return self.edit_focused_text(|edit| Self::apply_text_key(edit, event, is_shortcut, extends_selection));
         }
         // @INVARIANT A key that moved a scroll container never runs the guest, and one that left every container where it was
@@ -4462,7 +4463,11 @@ impl Shell {
         if selects_page {
             items.push(MenuEntry::new(ITEM_SELECT_ALL, "Select all", true));
             items.push(MenuEntry {
-                shortcut: find_shortcut_label(ShellAction::Find).unwrap_or_default(),
+                shortcut: if view.wants_search() {
+                    FIND_IN_APP_LABEL
+                } else {
+                    find_shortcut_label(ShellAction::Find).unwrap_or_default()
+                },
                 ..MenuEntry::new(ITEM_FIND, "Find in page", true)
             });
         }
@@ -5694,7 +5699,8 @@ impl Shell {
         let is_passed_on = match action {
             ShellAction::StepFind { .. } => self.active_view().solver().page_find().is_none(),
             ShellAction::MatchCase => self.focused_bar() != Some(BarField::Find),
-            ShellAction::Back | ShellAction::Forward | ShellAction::DevTools | ShellAction::Find => false,
+            ShellAction::Find => self.passes_search_to_app(),
+            ShellAction::Back | ShellAction::Forward | ShellAction::DevTools => false,
             _ => self.is_app_mode,
         };
         if is_passed_on {
@@ -5725,6 +5731,11 @@ impl Shell {
             ShellAction::StepFind { is_backward: false } => item_id(FIND_NEXT_ID_NAME, active_view),
             ShellAction::MatchCase => item_id(FIND_CASE_ID_NAME, active_view),
         })
+    }
+
+    // Shift opens the bar of nak in every app, and a field of a bar keeps the key as in a browser
+    fn passes_search_to_app(&self) -> bool {
+        !self.modifiers.shift_key() && self.bar_edit().is_none() && self.active_view().wants_search()
     }
 
     fn pick_cycled_tab_id(&self, is_backward: bool) -> u64 {

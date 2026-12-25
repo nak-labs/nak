@@ -3499,7 +3499,10 @@ fn a_hidden_frame_applies_only_the_title_and_the_timer_of_the_guest() {
     let pending_flags = view.input.field_edit.as_ref().unwrap().pending_flags;
     assert_eq!(pending_flags, FRAME_INPUT_TEXT_EDITED | FRAME_INPUT_TEXT_SUBMITTED);
     let context = view.read_guest_frame_context();
-    assert_eq!(context.input_flags, FRAME_INPUT_HIDDEN);
+    assert_eq!(
+        context.input_flags & (FRAME_INPUT_HIDDEN | pending_flags),
+        FRAME_INPUT_HIDDEN
+    );
     assert_eq!([context.pointer_x, context.pointer_y], [-1, -1]);
     assert_eq!([context.hover_ids[0], context.clicked_id], [0, 0]);
     assert_eq!(context.focused_id, SPLICE_FIELD);

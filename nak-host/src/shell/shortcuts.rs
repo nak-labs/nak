@@ -5,6 +5,8 @@
 use winit::event::KeyEvent;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
+/// Shortcut label for the `nak` find bar when an app handles `Ctrl+F`.
+pub(super) const FIND_IN_APP_LABEL: &str = "Ctrl+Shift+F";
 const ANY: Chord = Chord {
     control: None,
     alt: None,

@@ -27,6 +27,7 @@ To target NAK from another language, a port provides four pieces:
 | Read click | `if frame.clicked_id() == ADD { ... }` | `if (frame->clicked_id == add) { ... }` |
 | Environment flags | `frame.uses_dark_mode()`, `frame.uses_high_contrast()`, `frame.uses_reduced_motion()` | `frame->env_flags & NAK_ENV_DARK` (also `NAK_ENV_HIGH_CONTRAST`, `NAK_ENV_REDUCED_MOTION`) |
 | Theme for apps | `frame.user_palette()` | `NakUserPaletteInput` when `NAK_FRAME_INPUT_USER_PALETTE` is set (see [below](#theme-for-apps-in-c)) |
+| App search | `ui.request_search()` | `NAK_FRAME_OUTPUT_REQUEST_SEARCH` in `ui->output_flags` when `NAK_FRAME_INPUT_SUPPORTS_REQUEST_SEARCH` is set, reading `Ctrl+F` from `NAK_EVENT_KEY_DOWN` events |
 | Container nesting | `ui.container(style, \|ui\| { ... });` | `nak_ui_open(&ui, elem); ... nak_ui_close(&ui);` |
 | Static text (zero-copy) | `ui.text(style, "Hello")` | `nak_ui_text_static(&ui, elem, "Hello");` |
 | Dynamic / stack text | `ui.text(style, ("Clicks: ", n))` | `nak_ui_text_n(&ui, elem, buf, len);` (copies into Frame Arena) |

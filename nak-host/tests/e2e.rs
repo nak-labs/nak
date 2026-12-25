@@ -843,9 +843,7 @@ fn copy_in_the_menu_of_nak_puts_the_selected_text_of_the_page_on_the_clipboard_o
 #[test]
 #[ignore = "builds nak with the e2e-test feature and sends the mouse and the keys to its window, run by hand"]
 fn the_undo_and_redo_chords_step_the_typed_text_of_a_hex_field_and_then_the_colors_and_the_draft_file() {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, VK_CONTROL, VK_SHIFT, VK_Y, VK_Z,
-    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_SHIFT, VK_Y, VK_Z};
 
     const TYPED_BG: &str = "#102030";
     const TYPED_CARD: &str = "#203040";
@@ -893,11 +891,6 @@ fn the_undo_and_redo_chords_step_the_typed_text_of_a_hex_field_and_then_the_colo
         let colors_of_file = text.as_ref().map(|_| ["bg=", "card="].map(read_color));
         let wanted = file.map(|colors| colors.map(|color| Some(color.to_owned())));
         assert_eq!(colors_of_file, wanted, "after {keys:?}");
-    };
-    let click_field = |window: &Window, line: &str, id: u64| {
-        let [x, y, end_x, end_y] = find_box(line, "fields", id).unwrap();
-        let [x, y] = find_screen_point(window, [(x + end_x) / 2, (y + end_y) / 2]);
-        win_input::press_at(x, y, &[MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]);
     };
     let [slate_bg, slate_card] = [slate_bg.as_str(), slate_card.as_str()];
     let with_bg = Some([TYPED_BG, slate_card]);
@@ -996,6 +989,49 @@ fn ctrl_f_finds_a_greek_word_steps_through_it_and_leaves_the_active_match_select
     expect(&mut window, "2/3");
     win_input::send_keys(&[VK_ESCAPE]);
     window.wait_for_state(|line| find_field(line, "find").is_empty() && find_field(line, "selected") == "αναζήτηση");
+    close_by_stdin(&mut window);
+}
+
+// Catches an app text field swallowing `Ctrl+F`, the app missing the key in its events, and `Ctrl+Shift+F` going to
+// the app
+#[cfg(windows)]
+#[test]
+#[ignore = "builds nak with the e2e-test feature and a guest and sends the mouse and the keys to its window, run by hand"]
+fn ctrl_f_from_a_field_of_an_app_goes_to_the_search_of_the_app_and_with_shift_to_the_bar_of_nak() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_F, VK_SHIFT};
+
+    win_input::use_physical_pixels();
+    let root = Root::create("search-of-an-app");
+    let made = env::var_os("NAK_E2E_BUILDS").map(PathBuf::from);
+    let nak = find_nak(&root.path, made.as_deref(), V1);
+    let pack = build_binary("nak-pack", None, &[]);
+    let key = root.path.join("publisher.key");
+    fs::write(&key, TEST_SEED).unwrap();
+    let image = pack_guest(&pack, &key, "guests", "search", &root.path);
+    let mut command = Command::new(&nak);
+    command
+        .arg("--app")
+        .arg(&image)
+        .env("NAK_DATA_DIR", root.path.join("data"))
+        .env("NAK_E2E_RELEASES_PORT", find_closed_port().to_string());
+    let mut window = open_window(&root, "search_of_an_app", command);
+    let [search, note] = [nak_sdk::id("search"), nak_sdk::id("note")];
+    let line = window.wait_for_state(|line| find_box(line, "fields", note).is_some());
+    let has_values = |line: &str, texts: [&str; 2]| {
+        [search, note].map(|id| find_value(line, id).unwrap_or_default()) == texts.map(str::to_owned)
+    };
+
+    focus_window(window.child.id());
+    click_field(&window, &line, note);
+    win_input::send_text("ab");
+    window.wait_for_state(|line| has_values(line, ["", "ab"]));
+    win_input::send_keys(&[VK_CONTROL, VK_F]);
+    window.wait_for_state(|line| find_field(line, "focus") == format!("{search:x}"));
+    win_input::send_text("cd");
+    window.wait_for_state(|line| has_values(line, ["cd", "ab"]) && find_field(line, "find").is_empty());
+    win_input::send_keys(&[VK_CONTROL, VK_SHIFT, VK_F]);
+    win_input::send_text("search on");
+    window.wait_for_state(|line| find_field(line, "find") == "1/1" && has_values(line, ["cd", "ab"]));
     close_by_stdin(&mut window);
 }
 
@@ -2154,6 +2190,15 @@ fn close_by_stdin(window: &mut Window) {
         );
         thread::sleep(POLL_WAIT);
     }
+}
+
+#[cfg(windows)]
+fn click_field(window: &Window, line: &str, id: u64) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP};
+
+    let [x, y, end_x, end_y] = find_box(line, "fields", id).expect("the window shows the field");
+    let [x, y] = find_screen_point(window, [(x + end_x) / 2, (y + end_y) / 2]);
+    win_input::press_at(x, y, &[MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]);
 }
 
 #[cfg(windows)]

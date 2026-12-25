@@ -63,6 +63,9 @@ pub const FRAME_INPUT_RIGHT_CLICK: u32 = 1 << 8;
 /// Set by the Host in `FrameContext::input_flags` when the input region holds a `UserPaletteInput`, in every frame of an
 /// app that uses **Theme for apps**.
 pub const FRAME_INPUT_USER_PALETTE: u32 = 1 << 9;
+/// Set by the Host in `FrameContext::input_flags` on every frame when it reads `FRAME_OUTPUT_REQUEST_SEARCH` (`nak` 0.2
+/// leaves it clear).
+pub const FRAME_INPUT_SUPPORTS_REQUEST_SEARCH: u32 = 1 << 10;
 
 /// Set in `FrameContext::output_flags` when the guest exhausts `frame_arena_size` during `render()`.
 pub const FRAME_OUTPUT_ARENA_OVERFLOW: u32 = 1 << 0;
@@ -93,13 +96,18 @@ pub const FRAME_OUTPUT_UNSAVED_WORK: u32 = 1 << 5;
 /// Host to draw the frame as written. Guests must set it only when `FRAME_INPUT_USER_PALETTE` is set, because `nak` 0.2
 /// rejects frames that set it without the input flag.
 pub const FRAME_OUTPUT_USER_PALETTE: u32 = 1 << 6;
+/// Set in `FrameContext::output_flags` when the guest has a search and asks for `Ctrl+F`, which then reaches it as a key.
+/// `Ctrl+Shift+F` and the right-click menu still open the Host find bar in every app. Set it only when
+/// `FRAME_INPUT_SUPPORTS_REQUEST_SEARCH` is set, because `nak` 0.2 rejects the flag and passes `Ctrl+F` without it.
+pub const FRAME_OUTPUT_REQUEST_SEARCH: u32 = 1 << 7;
 /// The bits of `FrameContext::output_flags` this Host reads. Pass 0 refuses a frame that sets any other bit.
 pub const FRAME_OUTPUT_ACTIVE_BITS: u32 = FRAME_OUTPUT_ARENA_OVERFLOW
     | FRAME_OUTPUT_REQUEST_REDRAW
     | FRAME_OUTPUT_REQUEST_CAPTURE
     | FRAME_OUTPUT_HOVER_WAKE
     | FRAME_OUTPUT_HOLD
-    | FRAME_OUTPUT_USER_PALETTE;
+    | FRAME_OUTPUT_USER_PALETTE
+    | FRAME_OUTPUT_REQUEST_SEARCH;
 
 /// Shared 256-byte header at the start of the Ephemeral Frame Arena (`frame_arena_offset`, passed in `a0`), in four
 /// cache lines. The Host writes lines 0, 1 and 3 before `render()` and the guest writes line 2. Pass 0 refuses a frame

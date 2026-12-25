@@ -59,9 +59,10 @@ use history::{History, HistoryEntry, HistoryWrite, ViewAddress};
 use image_decodes::{DecodeRequest, ImageDecodes};
 use nak_abi::frame::{
     DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_INPUT_FILES_CHANGED, FRAME_INPUT_HIDDEN, FRAME_INPUT_RIGHT_CLICK,
-    FRAME_INPUT_ROUTE_CHANGED, FRAME_INPUT_SHOWN, FRAME_INPUT_TEXT_EDITED, FRAME_INPUT_TEXT_SUBMITTED,
-    FRAME_OUTPUT_HOLD, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_CAPTURE, FRAME_OUTPUT_REQUEST_REDRAW,
-    FRAME_OUTPUT_USER_PALETTE, FrameContext, MAX_HOLD_US, TextSplice, WatchEntry,
+    FRAME_INPUT_ROUTE_CHANGED, FRAME_INPUT_SHOWN, FRAME_INPUT_SUPPORTS_REQUEST_SEARCH, FRAME_INPUT_TEXT_EDITED,
+    FRAME_INPUT_TEXT_SUBMITTED, FRAME_OUTPUT_HOLD, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_CAPTURE,
+    FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_REQUEST_SEARCH, FRAME_OUTPUT_USER_PALETTE, FrameContext, MAX_HOLD_US,
+    TextSplice, WatchEntry,
 };
 use nak_abi::nak_file::{
     AssetIndexRecord, NAK_FILE_SUFFIX, NakHeader, SYM_HASH_BYTES, encode_build_id_hex, is_forbidden_metadata_char,
@@ -967,6 +968,12 @@ impl View {
         self.is_running() && flags & FRAME_OUTPUT_REQUEST_CAPTURE != 0
     }
 
+    /// Whether `Ctrl+F` goes to the guest, using the same two-frame rule as `wants_capture`.
+    pub fn wants_search(&self) -> bool {
+        let flags = self.output_flags & self.solver.output_flags();
+        self.is_running() && flags & FRAME_OUTPUT_REQUEST_SEARCH != 0
+    }
+
     /// Whether the last frame of the guest read a hover, so a change of the element under the pointer renders it again.
     pub fn wants_hover_wake(&self) -> bool {
         self.is_running() && self.output_flags & FRAME_OUTPUT_HOVER_WAKE != 0
@@ -1808,6 +1815,7 @@ impl View {
         }
         context.focused_id = focused_id;
         context.env_flags = self.input.env_flags;
+        context.input_flags |= FRAME_INPUT_SUPPORTS_REQUEST_SEARCH;
         let has_rendered = matches!(&guest.instance, InstanceState::Ready { instance, .. } if instance.has_rendered());
         // @INVARIANT A frame of a hidden View carries FRAME_INPUT_HIDDEN on either path, and the first frame on screen
         // after it FRAME_INPUT_SHOWN, so a guest never reads SHOWN while it is hidden
@@ -1940,7 +1948,7 @@ impl View {
             pointer_y: NO_POINTER,
             focused_id: self.input.sent_focused_id,
             timestamp_us,
-            input_flags: FRAME_INPUT_HIDDEN | route_flag,
+            input_flags: FRAME_INPUT_SUPPORTS_REQUEST_SEARCH | FRAME_INPUT_HIDDEN | route_flag,
             wall_clock_ms,
             env_flags: self.input.env_flags,
             ..FrameContext::default()

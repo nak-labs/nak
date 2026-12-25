@@ -376,7 +376,8 @@ fn fragment_inside_closed_details_opens_enclosing_sections() {
     buffers.draw(&mut shell);
     wait_for_arrivals(&mut shell);
     let flags = shell.tabs[0].views[0].read_guest_frame_context().input_flags;
-    assert_eq!(flags, FRAME_INPUT_HIDDEN | FRAME_INPUT_ROUTE_CHANGED);
+    let wanted = FRAME_INPUT_HIDDEN | FRAME_INPUT_ROUTE_CHANGED;
+    assert_eq!(flags & wanted, wanted);
     let first_tab = item_id(TAB_ID_NAME, shell.tabs[0].serial);
     shell.apply_shell_action(first_tab, 1280, 800);
     assert_shown(&mut shell);

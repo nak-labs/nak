@@ -3,6 +3,9 @@ use super::*;
 use crate::shell::ui::FIND_COUNT_ID_NAME;
 
 const FIELD: u64 = id("find_test_field");
+const APP_SEARCH: u64 = id("search");
+const APP_NOTE: u64 = id("note");
+const APP_TOGGLE: u64 = id("toggle");
 const FILLER: &str = "some words of a paragraph";
 
 // Catches a match over a bold run and a link that is missed, two blocks read as one word, a link that Enter does not
@@ -210,6 +213,63 @@ fn the_bar_stays_over_its_app_and_closes_on_esc_and_with_another_app() {
     open_through_bar(&mut shell, "about:home");
     buffers.draw(&mut shell);
     assert!(shell.focused_bar().is_none() && shell.view(0).solver().page_find().is_none());
+}
+
+// Catches an app with search missing `Ctrl+F`, getting it while a bar has focus or after stopping, `Ctrl+Shift+F` going
+// to the app, and a menu row showing the wrong shortcut or another pane's shortcut
+#[test]
+fn ctrl_f_goes_to_an_app_that_asks_for_it_and_shift_opens_the_bar_of_nak() {
+    let files = GuestFiles::write("find_app_search", 1);
+    let mut shell = open_workspace_guest(&files, "search");
+    let mut buffers = FrameBuffers::new();
+    buffers.draw(&mut shell);
+    let find_id = |shell: &mut Shell, modifiers: ModifiersState| {
+        shell.record_modifiers(modifiers);
+        shell.find_action_id(ShellAction::Find)
+    };
+    let read_menu_keys = |shell: &Shell, index: usize| {
+        let items = shell.collect_page_items(index, 0, None);
+        items.iter().find(|item| item.id == ITEM_FIND).unwrap().shortcut
+    };
+    let click_on = |shell: &mut Shell, buffers: &mut FrameBuffers, id: u64| {
+        let view = shell.view(0);
+        let rect = view.solver().node_rect(find_view_element(view, id));
+        click_at(shell, buffers, rect.x + rect.w / 2, rect.y + rect.h / 2);
+        buffers.draw(shell);
+    };
+
+    click_on(&mut shell, &mut buffers, APP_NOTE);
+    assert_eq!(shell.view(0).input.field_edit.as_ref().unwrap().id, APP_NOTE);
+    assert_eq!(find_id(&mut shell, ModifiersState::CONTROL), None);
+    let letter = Key::Character("φ".into());
+    shell.send_key_press(0, PhysicalKey::Code(KeyCode::KeyF), &letter, None, false);
+    buffers.draw(&mut shell);
+    buffers.draw(&mut shell);
+    assert!(has_text(&shell, "Searches 1"));
+    assert_eq!(shell.view(0).input.field_edit.as_ref().unwrap().id, APP_SEARCH);
+
+    let with_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
+    assert_eq!(find_id(&mut shell, with_shift), Some(OPEN_FIND));
+    shell.apply_shell_action(OPEN_FIND, 1280, 800);
+    assert_eq!(find_id(&mut shell, ModifiersState::CONTROL), Some(OPEN_FIND));
+    shell.apply_escape();
+    shell.focus_address();
+    assert_eq!(find_id(&mut shell, ModifiersState::CONTROL), Some(OPEN_FIND));
+    shell.close_bar_edit();
+
+    shell.apply_shell_action(NEW_VIEW, 1280, 800);
+    shell.close_bar_edit();
+    buffers.draw(&mut shell);
+    assert_eq!(find_id(&mut shell, ModifiersState::CONTROL), Some(OPEN_FIND));
+    assert_eq!(
+        [0, 1].map(|index| read_menu_keys(&shell, index)),
+        ["Ctrl+Shift+F", "Ctrl+F"]
+    );
+
+    shell.record_modifiers(ModifiersState::empty());
+    click_on(&mut shell, &mut buffers, APP_TOGGLE);
+    assert_eq!(find_id(&mut shell, ModifiersState::CONTROL), Some(OPEN_FIND));
+    assert_eq!(read_menu_keys(&shell, 0), "Ctrl+F");
 }
 
 fn build_line(parent_index: u32, width: u16, text: &str) -> UiElement {

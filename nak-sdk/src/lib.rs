@@ -74,9 +74,9 @@ use nak_abi::element::{
     MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, TEXT_INPUT_HEADER_BYTES, UiElement, count_ext_record_words,
 };
 use nak_abi::frame::{
-    FRAME_ELEMENTS_OFFSET, FRAME_INPUT_RIGHT_CLICK, FRAME_INPUT_USER_PALETTE, FRAME_OUTPUT_ARENA_OVERFLOW,
-    FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_CAPTURE, FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_USER_PALETTE,
-    RightClickInput, UserPaletteInput,
+    FRAME_ELEMENTS_OFFSET, FRAME_INPUT_RIGHT_CLICK, FRAME_INPUT_SUPPORTS_REQUEST_SEARCH, FRAME_INPUT_USER_PALETTE,
+    FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_CAPTURE, FRAME_OUTPUT_REQUEST_REDRAW,
+    FRAME_OUTPUT_REQUEST_SEARCH, FRAME_OUTPUT_USER_PALETTE, RightClickInput, UserPaletteInput,
 };
 use nak_abi::queue::Sqe;
 use nak_abi::route::{split_query_params, split_route};
@@ -382,6 +382,13 @@ impl ElementSink for ArenaSink {
         // @SAFETY ArenaSink lives only during run_frame, which stored the place of the events the Host wrote for this
         // frame, and the guest does not write the input region
         find_value(unsafe { read_input_slice(offset, count) }, id)
+    }
+
+    fn is_search_pressed(&self) -> bool {
+        let [offset, count] = [&EVENTS_OFFSET, &EVENTS_COUNT].map(|stored| stored.load(Ordering::Relaxed));
+        // @SAFETY As in `find_changed_value`
+        let events: &[InputEvent] = unsafe { read_input_slice(offset, count) };
+        events.iter().any(is_search_press)
     }
 
     fn write_sqe(&mut self, sqe: Sqe) -> bool {
@@ -1136,7 +1143,12 @@ pub unsafe fn run_frame(context: *mut FrameContext, render: impl FnOnce(&Frame, 
     } else {
         0
     };
-    let output_flags = overflow | redraw | capture | hover_wake;
+    let search = if ui.has_requested_search() && frame.0.input_flags & FRAME_INPUT_SUPPORTS_REQUEST_SEARCH != 0 {
+        FRAME_OUTPUT_REQUEST_SEARCH
+    } else {
+        0
+    };
+    let output_flags = overflow | redraw | capture | hover_wake | search;
     let redraw_at_us = ui.requested_redraw_at();
     let wake_at_us = ui.requested_wake_at();
     let requested_focus = ui.requested_focus();
@@ -1403,6 +1415,21 @@ fn find_value(events: &[InputEvent], id: u64) -> Option<u32> {
     changes.find(|change| change.id() == id).map(|change| change.value)
 }
 
+// Match the letter on ASCII layouts and the physical key elsewhere (such as Greek), matching `nak`'s shortcuts
+fn is_search_press(event: &InputEvent) -> bool {
+    let Some(pressed) = event
+        .key()
+        .filter(|key| event.kind == EVENT_KEY_DOWN && key.repeat == 0)
+    else {
+        return false;
+    };
+    let is_f = match u8::try_from(pressed.logical_key) {
+        Ok(letter @ 1..=127) => letter.eq_ignore_ascii_case(&b'f'),
+        _ => pressed.scancode == key::F.into(),
+    };
+    is_f && event.modifiers & (key::MOD_CTRL | key::MOD_ALT | key::MOD_SHIFT) == key::MOD_CTRL
+}
+
 fn locate(addr: u32) -> *mut u8 {
     #[cfg(not(any(test, feature = "host-sim")))]
     let base = 0;
@@ -1632,6 +1659,71 @@ mod tests {
         }
         assert_eq!(keep(17), (true, FRAME_OUTPUT_USER_PALETTE, HEAP_BYTES));
         assert_eq!(keep(18), (false, 0, HEAP_BYTES));
+        host_sim::reset_statics();
+        host_sim::set_guest_memory(0);
+    }
+
+    // Catches an output flag set without the input flag (`nak` 0.2 rejects it), a flag set without asking, a Greek or
+    // unnamed key at F's position that is missed, an ASCII F taken from its position, and Shift, repeats, or key-up
+    // treated as a search press.
+    #[test]
+    fn a_frame_asks_for_ctrl_f_only_from_a_nak_that_reads_it_and_finds_its_press_on_every_layout() {
+        let _statics = lock_statics();
+        let mut memory = std::vec![0u64; 128];
+        host_sim::reset_statics();
+        host_sim::set_guest_memory(memory.as_mut_ptr().expose_provenance());
+        let run = |input_flags: u32, asks: bool, event: InputEvent| {
+            // @SAFETY The event lies inside the Frame Arena at the start of `memory`, which outlives the frame
+            unsafe { locate(960).cast::<InputEvent>().write(event) };
+            let mut context = FrameContext {
+                input_flags,
+                frame_arena_size: 1024,
+                host_input_bytes: 64,
+                events_offset: 960,
+                events_count: 1,
+                ..FrameContext::default()
+            };
+            let mut is_pressed = false;
+            // @SAFETY context is a live FrameContext, and its arena lies in `memory`
+            unsafe { run_frame(&mut context, |_, ui| is_pressed = asks && ui.request_search()) };
+            (is_pressed, context.output_flags)
+        };
+        let build = |kind: u16, modifiers: u16, scancode: u8, repeat: u8, logical_key: char| InputEvent {
+            kind,
+            modifiers,
+            payload: bytemuck::cast(KeyEvent {
+                scancode: scancode.into(),
+                repeat,
+                logical_key: logical_key.into(),
+                ..KeyEvent::default()
+            }),
+        };
+        let press = build(EVENT_KEY_DOWN, key::MOD_CTRL, key::F, 0, 'f');
+        assert_eq!(
+            run(FRAME_INPUT_SUPPORTS_REQUEST_SEARCH, true, press),
+            (true, FRAME_OUTPUT_REQUEST_SEARCH)
+        );
+        assert_eq!(run(0, true, press), (true, 0));
+        assert_eq!(run(FRAME_INPUT_SUPPORTS_REQUEST_SEARCH, false, press), (false, 0));
+        for (event, is_search) in [
+            (build(EVENT_KEY_DOWN, key::MOD_CTRL, key::F, 0, 'φ'), true),
+            (build(EVENT_KEY_DOWN, key::MOD_CTRL, key::F, 0, '\0'), true),
+            (build(EVENT_KEY_DOWN, key::MOD_CTRL, key::Y, 0, 'f'), true),
+            (build(EVENT_KEY_DOWN, key::MOD_CTRL, key::F, 0, 'u'), false),
+            (
+                build(EVENT_KEY_DOWN, key::MOD_CTRL | key::MOD_SHIFT, key::F, 0, 'F'),
+                false,
+            ),
+            (
+                build(EVENT_KEY_DOWN, key::MOD_CTRL | key::MOD_ALT, key::F, 0, 'f'),
+                false,
+            ),
+            (build(EVENT_KEY_DOWN, 0, key::F, 0, 'f'), false),
+            (build(EVENT_KEY_DOWN, key::MOD_CTRL, key::F, 1, 'f'), false),
+            (build(EVENT_KEY_UP, key::MOD_CTRL, key::F, 0, 'f'), false),
+        ] {
+            assert_eq!(run(0, true, event).0, is_search, "{event:?}");
+        }
         host_sim::reset_statics();
         host_sim::set_guest_memory(0);
     }
