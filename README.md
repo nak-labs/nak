@@ -40,7 +40,7 @@ Download the release archive (`nak`, `nakd`, `nak-pack`) from the [Latest Releas
 
 ### Build From Source
 
-Requires [Rust](https://rustup.rs/) `1.100+` (stable):
+Requires [Rust](https://rustup.rs/) `1.101+` (stable):
 
 ```bash
 cargo run --release -p nak-host

@@ -19,6 +19,7 @@
 
 ### Changed
 
+- Building `nak`, `nakd`, `nak-pack`, or an app needs Rust 1.101, and `cargo build --release` keeps the folders of your machine out of the programs
 - `Server::wait` takes `&self`, so a server in an `Arc` can reload from another thread
 - `SIGTERM` shuts `nakd` down cleanly when running without a terminal, printing the pending summary, returning from `nakd::run`, and exiting with code 0
 - Rows of `about:settings` keep one description each, and a tooltip on an option explains what it does

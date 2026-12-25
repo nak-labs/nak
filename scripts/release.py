@@ -42,7 +42,7 @@ WORKSPACE_VERSION = re.compile(r'^\[workspace\.package\]$(?:\n(?!\[).*)*?\nversi
 def main():
     parser = argparse.ArgumentParser(description="Release builds of nak, nakd and nak-pack.")
     commands = parser.add_subparsers(dest="command", required=True)
-    build = commands.add_parser("build", help="build the three binaries with local paths remapped")
+    build = commands.add_parser("build", help="build the three binaries")
     build.add_argument("--target", required=True)
     build.add_argument("--tagged", action="store_true", help="set the update target and the release date")
     check = commands.add_parser("check-paths", help="fail when a file holds a path of this machine")
@@ -126,8 +126,6 @@ def cut_changelog_section(text, version):
 def build_binaries(target, tagged):
     env = dict(os.environ)
     flags = read_existing_rustflags(env)
-    for path, name in sorted(find_remaps().items(), key=lambda item: len(str(item[0]))):
-        flags.append(f"--remap-path-prefix={path}={name}")
     if target.endswith(STATIC_CRT_TARGET_SUFFIX):
         flags.append(STATIC_CRT_FLAG)
     env.pop("RUSTFLAGS", None)
@@ -270,10 +268,6 @@ def read_existing_rustflags(env):
     if encoded:
         return encoded.split("\x1f")
     return env.get("RUSTFLAGS", "").split()
-
-
-def find_remaps():
-    return {ROOT: "nak", find_cargo_home(): "cargo", find_sysroot(): "rustc"}
 
 
 def find_check_prefixes():
