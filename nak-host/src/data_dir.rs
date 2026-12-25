@@ -148,6 +148,16 @@ impl SeenFile {
     }
 }
 
+pub(crate) struct FileLock(pub(crate) File);
+
+impl Drop for FileLock {
+    // On Linux a child that another thread spawns has a copy of every open descriptor until its exec, and a close of
+    // this one leaves the file locked through that copy
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub fn find_data_dir(
     flag: Option<&Path>,
     variable: Option<&OsStr>,
@@ -322,12 +332,12 @@ pub fn format_file_error(action: &str, path: &Path, error: &io::Error) -> String
     format!("cannot {action} {}: {error}", path.display())
 }
 
-pub(crate) fn lock_file(dir: &Path, file_name: &str) -> Result<File, String> {
+pub(crate) fn lock_file(dir: &Path, file_name: &str) -> Result<FileLock, String> {
     let lock_path = dir.join(format!("{file_name}.{LOCK_EXTENSION}"));
-    let lock = open_lock_file(&lock_path)?;
-    lock.lock()
+    let file = open_lock_file(&lock_path)?;
+    file.lock()
         .map_err(|error| format_file_error("lock", &lock_path, &error))?;
-    Ok(lock)
+    Ok(FileLock(file))
 }
 
 /// Opens the file of a lock, created when missing and left as it is when present.
@@ -402,7 +412,6 @@ pub(crate) mod tests {
     use std::env;
     use std::fs::TryLockError;
     use std::process;
-    use std::time::Instant;
 
     use super::*;
 
@@ -654,17 +663,20 @@ pub(crate) mod tests {
             Ok(Vec::new())
         })
         .unwrap();
-        // A process another test spawns in the moment between its fork and its exec holds a copy of every open
-        // descriptor, the lock file included, so the lock frees once that child execs
-        let after_return = File::open(&lock_path).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            match after_return.try_lock() {
-                Ok(()) => break,
-                Err(TryLockError::WouldBlock) if Instant::now() < deadline => thread::sleep(Duration::from_millis(1)),
-                Err(error) => panic!("the lock is held after the update returned {error:?}"),
-            }
-        }
+        File::open(&lock_path).unwrap().try_lock().unwrap();
+    }
+
+    // Catches a lock that only the close of its file frees, which leaves the file locked while a child between its fork
+    // and its exec has a copy of the descriptor
+    #[test]
+    fn a_dropped_lock_is_free_while_a_copy_of_its_descriptor_is_open() {
+        let root = TempDir::create("lock-copy");
+        let lock = lock_file(&root.path, "state.cfg").unwrap();
+        let copy = lock.0.try_clone().unwrap();
+        drop(lock);
+        let second = File::open(root.path.join("state.cfg.lock")).unwrap();
+        second.try_lock().unwrap();
+        drop(copy);
     }
 
     #[test]

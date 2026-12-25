@@ -1,8 +1,8 @@
-use std::fs::{self, File};
+use std::fs;
 
 use super::*;
 use crate::data_dir::tests::{TempDir, build_named_data_dir};
-use crate::data_dir::{build_portable_dir, find_data_dir, lock_file};
+use crate::data_dir::{FileLock, build_portable_dir, find_data_dir, lock_file};
 use crate::sandbox::test_support::test_header;
 
 pub(crate) const PINNED_SECS: u64 = 1_796_259_600;
@@ -948,7 +948,7 @@ fn trust_server_key(store: &mut PinStore, remote: &RemoteAddress, shown: [u8; 32
 }
 
 /// Holds the lock of the file as another window would, so a write of the store waits until the lock drops.
-fn take_file_lock(dir: &TempDir) -> File {
+fn take_file_lock(dir: &TempDir) -> FileLock {
     lock_file(&dir.path, PINS_FILE_NAME).unwrap()
 }
 

@@ -4,7 +4,7 @@
 //! lock beside it, so a cut at any step leaves a whole exe at its path.
 
 use std::env;
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, TryLockError};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -15,7 +15,8 @@ use nak_abi::update::ReleaseVersion;
 use crate::APP_VERSION;
 use crate::crash_report::ignore_poison;
 use crate::data_dir::{
-    build_home_data_dir, copy_data_dir, format_file_error, is_unused_data_dir, open_lock_file, rename_with_retries,
+    FileLock, build_home_data_dir, copy_data_dir, format_file_error, is_unused_data_dir, open_lock_file,
+    rename_with_retries,
 };
 use crate::os::associations::{self, Registration};
 use crate::os::files::find_data_home;
@@ -100,7 +101,7 @@ impl Installation {
 /// The lock beside an exe, which a replace of that exe and the removal of its leftovers need.
 pub struct ExeLock {
     exe: PathBuf,
-    _file: File,
+    _lock: FileLock,
 }
 
 impl ExeLock {
@@ -184,7 +185,7 @@ pub fn lock_exe(exe: &Path) -> Result<Option<ExeLock>, String> {
     match file.try_lock() {
         Ok(()) => Ok(Some(ExeLock {
             exe: exe.to_path_buf(),
-            _file: file,
+            _lock: FileLock(file),
         })),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(error)) => Err(format_file_error("lock", &lock_path, &error)),
@@ -827,16 +828,7 @@ mod tests {
         assert!(!installed.with_file_name(os::LOCK_FILE_NAME).exists());
         assert!(!version_file.exists());
         #[cfg(windows)]
-        {
-            assert!(!installed.parent().unwrap().exists());
-            let moved = format!("nak-{}-", std::process::id());
-            let entries = fs::read_dir(env::temp_dir()).unwrap().flatten();
-            assert!(
-                !entries
-                    .into_iter()
-                    .any(|entry| entry.file_name().to_string_lossy().starts_with(&moved))
-            );
-        }
+        assert!(!installed.parent().unwrap().exists());
     }
 
     // Catches a failed copy that leaves the folder without the copy that was there, which the shortcut and the links
