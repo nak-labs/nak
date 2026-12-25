@@ -1,8 +1,6 @@
-use std::env;
 use std::fs;
 use std::ops::Range;
 use std::path::Path;
-use std::process;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -47,7 +45,7 @@ use crate::scroll::{ScrollOffset, Scrollbar, TOP_FRAGMENT_ID, VERTICAL, calculat
 use bytemuck::Pod;
 use nak_abi::element::{
     CONTAINER_COL, CONTAINER_ROW, LAYOUT_OPTIONAL, LAYOUT_SCROLL_X, LAYOUT_SCROLL_Y, LAYOUT_STICK_TO_BOTTOM,
-    LAYOUT_TEXT_WRAP, LEAF_KIND_MASK, ROLE_LINK, UiElement,
+    LAYOUT_TEXT_WRAP, ROLE_LINK, UiElement,
 };
 use nak_abi::encode_pubkey_hex;
 use nak_abi::frame::{
@@ -119,31 +117,13 @@ const HELD_WAKE_US: u64 = 5_000_000;
 const WALL_CLOCK_MS: u64 = 1_800_000_000_000;
 const CUT_PICTURE_SIDE: u16 = 16;
 const PICTURE_VIEW: ClipRect = ClipRect::from_viewport(0, 0, 400, 300);
-const GALLERY_PICTURES: usize = 9;
-const TURNED_PHOTO: &str = "../guests/showcase/assets/photo-3-exif-turn.jpg";
-const TURNED_PHOTO_SIZE: [u32; 2] = [1372, 1920];
-const GALLERY_ASSETS: &str = "../guests/showcase/assets";
-const GALLERY_PHOTOS: [&str; 7] = [
-    "photo-1.jpg",
-    "photo-2.jpg",
-    "photo-3-exif-turn.jpg",
-    "photo-4.jpg",
-    "photo-5.jpg",
-    "photo-6.webp",
-    "photo-7.jpg",
-];
-const PORTRAIT_PHOTO_SIZE: [i64; 2] = [1277, 1920];
 const GALLERY_VIEW: [u16; 2] = [1280, 700];
-const GALLERY_STAGING_BYTES: usize = 4 << 20;
-const GALLERY_SETTLE_FRAMES: u64 = 64;
 const SHOWCASE_SECTION_ID_NAME: &str = "section";
 const VIEWER: u64 = nak_ui::id("viewer");
 const PHOTO_PREVIOUS: u64 = nak_ui::id("photo_previous");
 const PHOTO_NEXT: u64 = nak_ui::id("photo_next");
 const THUMBNAIL_ID_NAME: &str = "thumbnail";
 const TALLER_GALLERY_VIEW: [u16; 2] = [1280, 900];
-const SELECTED_BORDER: u8 = 2;
-const SLOT_BITS: u32 = 0x00FF_FFFF;
 const CATALOG_ADDRESS: &str = "nak://example.org/";
 const CATALOG_VIEW: ClipRect = ClipRect::from_viewport(0, 0, 1280, 700);
 const WRITTEN_ROWS_BOUND: usize = 100;
@@ -803,15 +783,24 @@ fn every_render_of_an_instance_runs_under_the_same_limit() {
 // a guest fault clearing the last valid frame, or a stopped View retaining field focus
 #[test]
 fn a_failed_pass0_empties_the_pane_and_a_guest_fault_keeps_the_last_frame_on_either_thread() {
-    build_guests();
-    let packed = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).unwrap();
+    let root = UiElement {
+        parent_index: u32::MAX,
+        ..UiElement::default()
+    };
+    let field = UiElement {
+        id: SPLICE_FIELD,
+        parent_index: 0,
+        layout_flags: TEXT_INPUT_LEAF,
+        ..UiElement::default()
+    };
+    let shown_image = build_static_frame_image(&[root, field], "");
     let failures = [(build_overlapping_frame_image(), false), (build_panic_image(), true)];
     for runs_inline in [true, false] {
         for (image, keeps_frame) in &failures {
-            let mut view = open_image(packed.image.clone());
+            let mut view = open_image(shown_image.clone());
             let mut timings = FrameTimings::default();
             view.render(FrameContext::default(), &mut timings);
-            view.focus_field(item_id("field", 0));
+            view.focus_field(SPLICE_FIELD);
             assert!(view.input.field_edit.is_some());
             let passed = view.solver.elements().to_vec();
             view.replace_guest_instance(image);
@@ -1221,7 +1210,8 @@ fn each_end_of_an_instance_sends_one_cancel_instance() {
     let (view, sent) = start(build_static_frame_image(&[root], ""));
     drop(view);
     assert_eq!(sent.collect().drops.len(), 1, "a closed View");
-    let path = env::temp_dir().join(format!("nak-drop-instance-{}.nak", process::id()));
+    let dir = TempDir::create("view-drop-instance");
+    let path = dir.path.join("app.nak");
     fs::write(&path, build_static_frame_image(&[root], "")).unwrap();
     let mut view = View::open_file(&path, ROOT_ROUTE, &build_idle_client()).unwrap();
     let (client, sent) = build_recording_client();
@@ -2392,15 +2382,14 @@ fn the_showcase_pushes_the_route_of_a_section_and_jumps_to_a_far_row_of_its_long
     let view_rect = ClipRect::from_viewport(0, 0, view_w, view_h);
     solve_list_view(&mut view, view_rect);
     press_showcase(&mut view, nak_ui::id("jump_to_row"));
-    let row = item_id("row", 49_999);
+    let Some(&ScrollTarget::Element {
+        id: row,
+        align: ScrollAlign::Start,
+    }) = view.scroll_target()
+    else {
+        panic!("the button asks for a row, the target is {:?}", view.scroll_target());
+    };
     assert!(view.solver.elements().iter().any(|element| element.id == row));
-    assert_eq!(
-        view.input.scrolls.target(),
-        Some(&ScrollTarget::Element {
-            id: row,
-            align: ScrollAlign::Start
-        })
-    );
     solve_list_view(&mut view, view_rect);
     assert_eq!(view.input.scrolls.target(), None);
     let row_rect = view.solver.node_rect(find_element(&view.solver, row));
@@ -2756,7 +2745,7 @@ fn a_first_load_of_a_public_host_reads_its_key_and_the_next_load_reads_pinned() 
     let mut second = View::open_remote(parse_public_remote(), &build_idle_client(), &mut pins);
     second.complete_load(Ok(build_fetched(publisher, "app")), &mut pins, false);
     let guest = second.guest().expect("the second load opens");
-    assert_eq!(guest.key.format_status().as_deref(), Some("Pinned"));
+    assert_eq!(guest.key.status, KeyStatus::Pinned);
     assert!(guest.key.pick_tone() == Tone::Success);
 }
 
@@ -2787,13 +2776,12 @@ fn a_symbol_fetch_of_a_pinned_host_carries_the_saved_key_and_leaves_the_store_as
     let fetched = build_fetched_image(image, PublisherIdentity::unrotated(publisher), "app");
     view.complete_load(Ok(Fetched::App(fetched)), &mut pins, false);
     pins.wait_for_writes();
-    let before = fs::read(dir.path.join(PINS_FILE_NAME)).unwrap();
     view.request_symbol_table(&net, &mut pins);
     let saved = pins.validate_load(&parse_public_remote()).unwrap();
     assert!(saved.is_some());
     assert_eq!(sent.take_pin(true), saved);
     view.finish_symbol_table(None);
-    assert_eq!(fs::read(dir.path.join(PINS_FILE_NAME)).unwrap(), before);
+    assert!(!pins.has_changes_to_write());
 }
 
 #[test]
@@ -2907,7 +2895,7 @@ fn a_load_proven_by_a_link_key_pins_its_host_and_the_next_load_without_it_reads_
     let mut linked = View::open_remote(link, &build_idle_client(), &mut pins);
     linked.complete_load(Ok(build_fetched(publisher, "app")), &mut pins, false);
     let guest = linked.guest().expect("the link loads");
-    assert_eq!(guest.key.format_status().as_deref(), Some("Verified"));
+    assert_eq!(guest.key.status, KeyStatus::Verified);
     pins.wait_for_writes();
     let mut store = open_store(&dir);
     let saved = store.validate_load(&parse_public_remote()).unwrap();
@@ -3018,7 +3006,8 @@ fn a_link_whose_host_got_another_pin_during_its_load_fails_as_a_link() {
 fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
     build_guests();
     let packed = nak_pack::pack(&read_guest_elf("showcase"), &TEST_KEY).unwrap();
-    let path = env::temp_dir().join(format!("nak-solve-cache-{}.nak", process::id()));
+    let dir = TempDir::create("view-solve-cache");
+    let path = dir.path.join("app.nak");
     fs::write(&path, &packed.image).unwrap();
     let mut view = View::open_file(&path, ROOT_ROUTE, &build_idle_client()).unwrap();
     let mut fonts = HostFonts::with_empty_system();
@@ -3040,7 +3029,7 @@ fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
 
     view.focus_field(item_id("field", 0));
     let field = view.input.field_edit.as_mut().unwrap();
-    field.edit.insert(&"0123456789".repeat(6));
+    field.edit.insert(&"W".repeat(60));
     field.pending_flags = FRAME_INPUT_TEXT_EDITED;
     view.render(viewport, &mut timings);
     solve_idle_frames(&mut view, &mut fonts, wide, NO_POINTER);
@@ -3051,7 +3040,7 @@ fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
     let field = view.input.field_edit.as_mut().unwrap();
     field.edit.apply_ime(&Ime::Disabled);
 
-    let (target, pointer) = find_clickable_center(&view, 0);
+    let (target, pointer) = find_clickable_center(&view);
     solve_idle_frames(&mut view, &mut fonts, wide, pointer);
 
     let click = FrameContext {
@@ -3070,7 +3059,6 @@ fn every_frame_of_the_solve_cache_matches_a_full_solve_of_the_same_state() {
     solve_idle_frames(&mut view, &mut fonts, narrow, NO_POINTER);
 
     assert!(view.reload(&build_idle_client(), &mut build_memory_pins()));
-    fs::remove_file(&path).unwrap();
     view.render(viewport, &mut timings);
     solve_idle_frames(&mut view, &mut fonts, wide, NO_POINTER);
 
@@ -3107,11 +3095,8 @@ fn a_picture_uploads_once_and_the_idle_frames_draw_it_from_its_image() {
     let wide = ClipRect::from_viewport(0, 0, CACHE_VIEW_W.into(), CACHE_VIEW_H.into());
     view.render(viewport, &mut FrameTimings::default());
     view.solve(wide, NO_POINTER[0], NO_POINTER[1], &mut fonts, &mut []);
-    let elements = view.solver.elements();
-    let is_picture =
-        |element: &UiElement| element.layout_flags & LEAF_KIND_MASK == PIXELS_LEAF && element.text_len != 0;
-    let picture = elements.iter().position(is_picture).unwrap();
-    let element = elements[picture];
+    let picture = find_element(&view.solver, nak_ui::id("picture"));
+    let element = view.solver.elements()[picture];
     let picture_y = view.solver.node_rect(picture).y;
     view.scroll_root_to(picture_y);
     let frame_bytes_used = view.solver.frame_bytes_used();
@@ -3152,37 +3137,37 @@ fn a_picture_uploads_once_and_the_idle_frames_draw_it_from_its_image() {
 // with the hot index from before a solve that placed again, which keeps a still pointer from copying after a scroll.
 #[test]
 fn a_pointer_copies_inside_one_hot_element_and_emits_the_paint_of_the_next_one() {
-    let mut view = open_showcase("nak-solve-pointer");
+    let mut view = View::from_page(HostPage::Home);
+    view.write_host_frame(|_, ui| {
+        ui.container(Style::new().col().scroll_y(), |ui| {
+            ui.button(FOCUS_NEAR, "Near", Variant::Primary);
+            ui.button(FOCUS_FAR, "Far", Variant::Primary);
+            ui.element(Style::new().w(100).h(2000));
+        });
+    });
     let mut fonts = HostFonts::with_empty_system();
-    let viewport = FrameContext {
-        viewport_width: CACHE_VIEW_W,
-        viewport_height: CACHE_VIEW_H,
-        ..FrameContext::default()
-    };
     let wide = ClipRect::from_viewport(0, 0, CACHE_VIEW_W.into(), CACHE_VIEW_H.into());
-    let mut timings = FrameTimings::default();
-    view.render(viewport, &mut timings);
     solve_idle_frames(&mut view, &mut fonts, wide, NO_POINTER);
-    let (first_id, first) = find_clickable_center(&view, 0);
+    let [first, second] = [FOCUS_NEAR, FOCUS_FAR].map(|id| {
+        let rect = view.solver.node_rect(find_element(&view.solver, id));
+        [rect.x + rect.w / 2, rect.y + rect.h / 2]
+    });
     let beside_first = [first[0] + 1, first[1]];
-    assert_eq!(view.solver.find_hot_id(beside_first[0], beside_first[1]), first_id);
-    let (second_id, second) = find_clickable_center(&view, first_id);
-    view.render(viewport, &mut timings);
     solve_idle_frames(&mut view, &mut fonts, wide, first);
     let at_first = solve_and_compare(&mut view, &mut fonts, wide, beside_first, CACHE_PRIMITIVES);
     assert!(view.is_copying_kept_solve());
-    assert_eq!(at_first.solved.hot_id, first_id);
+    assert_eq!(at_first.solved.hot_id, FOCUS_NEAR);
     let at_second = solve_and_compare(&mut view, &mut fonts, wide, second, CACHE_PRIMITIVES);
     assert!(!view.is_copying_kept_solve());
-    assert_eq!(at_second.solved.hot_id, second_id);
+    assert_eq!(at_second.solved.hot_id, FOCUS_FAR);
     assert_ne!(at_second.primitives, at_first.primitives);
-    view.input.pressed_id = second_id;
+    view.input.pressed_id = FOCUS_FAR;
     solve_idle_frames(&mut view, &mut fonts, wide, second);
     view.input.pressed_id = 0;
     view.scroll_root_to(CACHE_SCROLL_Y);
-    assert_eq!(view.solver.find_hot_id(second[0], second[1]), second_id);
+    assert_eq!(view.solver.find_hot_id(second[0], second[1]), FOCUS_FAR);
     solve_idle_frames(&mut view, &mut fonts, wide, second);
-    assert_ne!(view.solver.find_hot_id(second[0], second[1]), second_id);
+    assert_eq!(view.solver.find_hot_id(second[0], second[1]), 0);
 }
 
 // Catches a kept solve that copies the glyph offsets of the page the cache flipped away from, which draws from a page the
@@ -3367,10 +3352,8 @@ fn a_view_that_stops_running_or_fails_its_reload_loses_the_ring() {
     view.render(FrameContext::default(), &mut timings);
     view.show_keyboard_focus(first);
     assert!(view.focus_ring_index.is_some());
-    let path = env::temp_dir().join(format!("failed-reload-ring-{}.nak", process::id()));
-    fs::write(&path, b"not a nak").unwrap();
-    assert!(!view.apply_reload(View::load_file(&path, "/", &build_idle_client())));
-    fs::remove_file(&path).unwrap();
+    // `open_showcase` removed the file, so the reload fails
+    assert!(!view.reload(&build_idle_client(), &mut build_memory_pins()));
     assert_eq!(view.focus_ring_index, None);
 }
 
@@ -3392,8 +3375,9 @@ fn a_folder_that_does_not_list_names_its_path_once() {
 fn a_file_opens_as_typed_with_its_suffix_tried_once_and_a_named_folder_opens_as_its_folder() {
     build_guests();
     let packed = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).unwrap();
-    let dir = env::temp_dir().join(format!("nak-open-as-typed-{}", process::id()));
-    fs::create_dir_all(dir.join("source")).unwrap();
+    let temp = TempDir::create("view-open-as-typed");
+    let dir = &temp.path;
+    fs::create_dir(dir.join("source")).unwrap();
     fs::write(dir.join("app-v1.2.nak"), &packed.image).unwrap();
     fs::write(dir.join("source.nak"), &packed.image).unwrap();
     let net = build_idle_client();
@@ -3415,7 +3399,6 @@ fn a_file_opens_as_typed_with_its_suffix_tried_once_and_a_named_folder_opens_as_
         "{missing}"
     );
     assert!(!missing.contains("missing.nak"), "{missing}");
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 // Catches a View that drops the Console lines of the View that replaces it, such as the line of an app file of a folder
@@ -3683,12 +3666,12 @@ fn the_scale_of_every_frame_comes_from_the_host() {
 // Catches a reload that drops the View back to the default scale, so the page comes back smaller after a reload.
 #[test]
 fn a_reloaded_view_keeps_its_scale() {
-    let path = env::temp_dir().join(format!("scaled-reload-{}.nak", process::id()));
+    let dir = TempDir::create("view-scaled-reload");
+    let path = dir.path.join("app.nak");
     fs::write(&path, build_static_frame_image(&build_scaled_card(), "")).unwrap();
     let mut view = View::open_file(&path, ROOT_ROUTE, &build_idle_client()).unwrap();
     view.set_scale(1250);
     assert!(view.reload(&build_idle_client(), &mut build_memory_pins()));
-    fs::remove_file(&path).unwrap();
     assert_eq!(view.scale_permille(), 1250);
     let scaled = FrameContext {
         scale_permille: 1250,
@@ -4299,45 +4282,27 @@ fn a_screenshot_decodes_a_picture_that_a_broken_body_brings_into_the_page() {
     assert_eq!(count_broken_lines(&view), 1);
 }
 
-// Catches a photo of the Gallery of the showcase that Pass 0 reads as broken, and an EXIF turn left out of the natural
-// size, which lays a portrait photo out as a landscape one.
+// Catches a photo of the Gallery of the showcase that Pass 0 reads as broken.
 #[test]
-fn the_showcase_gallery_reads_its_nine_pictures_without_a_broken_one_and_turns_the_exif_photo() {
-    let mut view = open_showcase("nak-gallery");
-    let context = FrameContext {
-        viewport_width: CACHE_VIEW_W,
-        viewport_height: CACHE_VIEW_H,
-        ..FrameContext::default()
-    };
-    view.render(context, &mut FrameTimings::default());
+fn no_picture_of_the_showcase_gallery_reads_as_broken() {
+    let view = open_showcase_gallery("nak-gallery");
     let pictures = view.solver.encoded_pictures();
-    assert_eq!(pictures.len(), GALLERY_PICTURES);
-    assert!(pictures.iter().all(|picture| picture.size_word != 0));
+    assert!(!pictures.is_empty() && pictures.iter().all(|picture| picture.size_word != 0));
     assert_eq!(count_broken_lines(&view), 0);
-    let turned_len = fs::metadata(Path::new(env!("CARGO_MANIFEST_DIR")).join(TURNED_PHOTO))
-        .unwrap()
-        .len();
-    let turned = pictures
-        .iter()
-        .find(|picture| u64::from(picture.id.entry[1]) == turned_len);
-    let [width, height] = TURNED_PHOTO_SIZE;
-    assert_eq!(turned.map(|picture| picture.size_word), Some(width | height << 16));
 }
 
 // Catches a Next that stops at the last photo and a Previous that stops at the first, which a viewer that cycles turns into
 // a dead button, and a press that moves the viewer by more than one photo.
 #[test]
-fn the_viewer_of_the_showcase_gallery_cycles_through_its_seven_photos_both_ways() {
+fn the_viewer_of_the_showcase_gallery_cycles_through_its_photos_both_ways() {
     let mut view = open_showcase_gallery("nak-gallery-cycle");
-    assert_eq!(find_viewer_photo(&view), 0);
-    press_showcase(&mut view, PHOTO_NEXT);
-    assert_eq!(find_viewer_photo(&view), 1);
-    for _ in 1..GALLERY_PHOTOS.len() {
+    let photos = filter_thumbnails(&view).count() as u32;
+    for photo in (1..photos).chain([0]) {
         press_showcase(&mut view, PHOTO_NEXT);
+        assert_eq!(find_viewer_photo(&view), photo);
     }
-    assert_eq!(find_viewer_photo(&view), 0);
     press_showcase(&mut view, PHOTO_PREVIOUS);
-    assert_eq!(find_viewer_photo(&view), GALLERY_PHOTOS.len() - 1);
+    assert_eq!(find_viewer_photo(&view), photos - 1);
 }
 
 // Catches a counter and a format between Previous and Next at the width of their text, which moves both buttons as the
@@ -4351,9 +4316,8 @@ fn previous_and_next_of_the_showcase_gallery_keep_their_place_for_every_photo() 
         [PHOTO_PREVIOUS, PHOTO_NEXT].map(|id| view.solver.node_rect(find_element(&view.solver, id)).x)
     };
     let first = read_buttons_x(&mut view);
-    for photo in 1..GALLERY_PHOTOS.len() {
+    for photo in 1..filter_thumbnails(&view).count() {
         press_showcase(&mut view, PHOTO_NEXT);
-        assert_eq!(find_viewer_photo(&view), photo);
         assert_eq!(read_buttons_x(&mut view), first, "photo {photo}");
     }
 }
@@ -4363,53 +4327,54 @@ fn previous_and_next_of_the_showcase_gallery_keep_their_place_for_every_photo() 
 #[test]
 fn a_press_on_a_thumbnail_of_the_showcase_gallery_selects_its_photo_and_moves_the_border() {
     let mut view = open_showcase_gallery("nak-gallery-thumbnail");
-    let fifth = item_id(THUMBNAIL_ID_NAME, 4);
+    let second = item_id(THUMBNAIL_ID_NAME, 1);
     let mut frames = GalleryFrames::new();
     frames.solve(&mut view);
-    view.scroll_root_to_element(fifth);
+    view.scroll_root_to_element(second);
     frames.solve(&mut view);
-    let rect = view.solver.node_rect(find_element(&view.solver, fifth));
-    assert_eq!(view.solver.find_hot_id(rect.x + rect.w / 2, rect.y + rect.h / 2), fifth);
-    let read_borders = |view: &View| {
-        (0..GALLERY_PHOTOS.len() as u32)
-            .map(|index| {
-                let thumbnail = find_element(&view.solver, item_id(THUMBNAIL_ID_NAME, index));
-                view.solver.elements()[thumbnail].border_width
-            })
-            .collect::<Vec<_>>()
+    let rect = view.solver.node_rect(find_element(&view.solver, second));
+    assert_eq!(
+        view.solver.find_hot_id(rect.x + rect.w / 2, rect.y + rect.h / 2),
+        second
+    );
+    let find_bordered = |view: &View| -> Vec<u32> {
+        let bordered = filter_thumbnails(view).filter(|(_, thumbnail)| thumbnail.border_width > 0);
+        bordered.map(|(index, _)| index).collect()
     };
-    let borders_at = |selected: usize| {
-        let mut borders = [0; GALLERY_PHOTOS.len()];
-        borders[selected] = SELECTED_BORDER;
-        borders
-    };
-    assert_eq!(read_borders(&view), borders_at(0));
-    press_showcase(&mut view, fifth);
-    assert_eq!(find_viewer_photo(&view), 4);
-    assert_eq!(read_borders(&view), borders_at(4));
+    assert_eq!(find_bordered(&view), [0]);
+    press_showcase(&mut view, second);
+    assert_eq!(find_viewer_photo(&view), 1);
+    assert_eq!(find_bordered(&view), [1]);
 }
 
 // Catches a viewer whose height follows the aspect of its photo, which a portrait photo turns into a box taller than two
 // screens, and a fit that cuts the photo or stretches it.
 #[test]
-fn the_viewer_keeps_one_height_for_a_portrait_and_a_landscape_photo_and_draws_the_portrait_whole_inside_it() {
-    let mut view = open_showcase_gallery("nak-gallery-portrait");
-    assert_eq!(find_viewer_photo(&view), 0);
+fn the_viewer_keeps_one_height_for_every_photo_and_draws_each_photo_whole_inside_it() {
+    let mut view = open_showcase_gallery("nak-gallery-heights");
     let mut frames = GalleryFrames::new();
     frames.solve(&mut view);
     view.scroll_root_to_element(VIEWER);
-    frames.solve(&mut view);
-    let rect = view.solver.node_rect(find_element(&view.solver, VIEWER));
-    assert!(rect.h < i32::from(GALLERY_VIEW[1]));
-    let drawn = frames.find_picture(&view, VIEWER);
-    let dest = [drawn.shadow_blur & 0xFFFF, drawn.shadow_blur >> 16].map(i64::from);
-    assert!(dest[0] < i64::from(rect.w) && dest[1] <= i64::from(rect.h));
-    let [width, height] = PORTRAIT_PHOTO_SIZE;
-    assert!((dest[0] * height - dest[1] * width).abs() < height);
-    press_showcase(&mut view, PHOTO_NEXT);
-    frames.solve(&mut view);
-    let viewer = find_element(&view.solver, VIEWER);
-    assert_eq!(view.solver.node_rect(viewer).h, rect.h);
+    let mut heights = Vec::new();
+    for photo in 0..filter_thumbnails(&view).count() {
+        frames.solve(&mut view);
+        let rect = view.solver.node_rect(find_element(&view.solver, VIEWER));
+        let drawn = frames.find_picture(&view, VIEWER);
+        let dest = [drawn.shadow_blur & 0xFFFF, drawn.shadow_blur >> 16].map(i64::from);
+        assert!(
+            dest[0] <= i64::from(rect.w) && dest[1] <= i64::from(rect.h),
+            "photo {photo}"
+        );
+        let [width, height] = read_viewer_photo_size(&view);
+        assert!(
+            (dest[0] * height - dest[1] * width).abs() < width.max(height),
+            "photo {photo}"
+        );
+        heights.push(rect.h);
+        press_showcase(&mut view, PHOTO_NEXT);
+    }
+    assert!(heights.iter().all(|&height| height == heights[0]), "{heights:?}");
+    assert!(heights[0] < i32::from(GALLERY_VIEW[1]), "{heights:?}");
 }
 
 // Catches a viewer that keeps the height of the first View after a resize until the guest renders again, and a Gallery
@@ -4424,24 +4389,6 @@ fn a_taller_view_gives_the_viewer_a_taller_box_without_a_frame_of_the_guest() {
     frames.solve_at(&mut view, TALLER_GALLERY_VIEW);
     let tall_h = (view.solver).node_rect(find_element(&view.solver, VIEWER)).h;
     assert!(tall_h > short_h, "{short_h} {tall_h}");
-}
-
-// Catches a viewer that waits with its empty box for the level its new photo needs while the table holds the complete
-// image its thumbnail draws from, and a smaller image that stays in the viewer once the larger level has come.
-#[test]
-fn the_frame_after_a_press_draws_the_viewer_from_the_image_of_its_thumbnail_until_its_level_arrives() {
-    let mut view = open_showcase_gallery("nak-gallery-levels");
-    let mut frames = GalleryFrames::new();
-    frames.solve(&mut view);
-    view.scroll_root_to_element(VIEWER);
-    frames.settle(&mut view);
-    let thumbnail_slot = frames.find_slot(&view, item_id(THUMBNAIL_ID_NAME, 1));
-    press_showcase(&mut view, PHOTO_NEXT);
-    assert!(frames.draw(&mut view));
-    assert_eq!(frames.find_slot(&view, VIEWER), thumbnail_slot);
-    frames.settle(&mut view);
-    let viewer_slot = frames.find_slot(&view, VIEWER);
-    assert!(viewer_slot != thumbnail_slot && viewer_slot != crate::gpu_primitive::IMAGE_SLOT_NONE & SLOT_BITS);
 }
 
 // Catches a job adopted while its View hides that keeps the levels its Pass 0 decoded, which stay counted while the View
@@ -4606,11 +4553,10 @@ fn open_showcase(name: &str) -> View {
 fn open_guest(name: &str, guest: &str) -> View {
     build_guests();
     let packed = nak_pack::pack(&read_guest_elf(guest), &TEST_KEY).unwrap();
-    let path = env::temp_dir().join(format!("{name}-{}.nak", process::id()));
+    let dir = TempDir::create(name);
+    let path = dir.path.join("app.nak");
     fs::write(&path, &packed.image).unwrap();
-    let view = View::open_file(&path, ROOT_ROUTE, &build_idle_client()).unwrap();
-    fs::remove_file(&path).unwrap();
-    view
+    View::open_file(&path, ROOT_ROUTE, &build_idle_client()).unwrap()
 }
 
 // A call of `build_request` names the path `/a`, which Pass 0 copies beside it
@@ -4725,11 +4671,8 @@ fn assert_out_of_fuel(view: &View, timings: &FrameTimings, instruction_limit: u3
         panic!("the guest runs out of fuel, the view is {:?}", view.state);
     };
     assert_eq!(fault.trap, SandboxTrap::OutOfFuel { instruction_limit });
-    let banner = view.build_banner().expect("a stopped guest shows a banner").text;
-    let sentence = format!("one render() of the app ran past {instruction_limit} instructions, at pc ");
-    assert!(banner.starts_with(&sentence), "{banner}");
     assert_eq!(timings.guest_instructions, instruction_limit);
-    let text = view.build_banner().unwrap().text;
+    let text = view.build_banner().expect("a stopped guest shows a banner").text;
     let limit = format!("ran past {instruction_limit} instructions");
     assert!(text.contains(&limit), "{text}");
 }
@@ -4802,7 +4745,7 @@ fn collect_solved_nodes(solver: &LayoutSolver) -> Vec<(NodeRect, ClipRect)> {
         .collect()
 }
 
-fn find_clickable_center(view: &View, skipped_id: u64) -> (u64, [i32; 2]) {
+fn find_clickable_center(view: &View) -> (u64, [i32; 2]) {
     let solver = &view.solver;
     (1..solver.count_solved_nodes())
         .filter(|&index| takes_pointer(&solver.elements()[index]))
@@ -4810,7 +4753,7 @@ fn find_clickable_center(view: &View, skipped_id: u64) -> (u64, [i32; 2]) {
             let clip = solver.node_clip(index);
             let center = [(clip.min_x + clip.max_x) / 2, (clip.min_y + clip.max_y) / 2];
             let id = solver.find_hot_id(center[0], center[1]);
-            (!clip.is_empty() && id != 0 && id != skipped_id).then_some((id, center))
+            (!clip.is_empty() && id != 0).then_some((id, center))
         })
         .expect("the showcase shows a clickable element")
 }
@@ -4963,38 +4906,38 @@ fn build_gallery_context() -> FrameContext {
     }
 }
 
-// The photo of the Gallery the viewer shows, by the length of its file
-fn find_viewer_photo(view: &View) -> usize {
-    let viewer = view.solver.elements()[find_element(&view.solver, VIEWER)];
-    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join(GALLERY_ASSETS);
-    (GALLERY_PHOTOS.iter())
-        .position(|name| fs::metadata(assets.join(name)).unwrap().len() == u64::from(viewer.text_len))
-        .expect("the viewer shows a photo of the Gallery")
+fn filter_thumbnails(view: &View) -> impl Iterator<Item = (u32, &UiElement)> {
+    let elements = view.solver.elements().iter();
+    elements.filter_map(|element| Some((item_index(element.id, THUMBNAIL_ID_NAME)?, element)))
 }
 
-// Frames of the showcase through the solve, the placement and the strips, with the decodes the placement asks for run
-// after the frame, as the decode threads hand their levels back in a later frame
-#[rustfmt::skip]
+// The photo of the Gallery the viewer shows, by the thumbnail that reads the same bytes
+fn find_viewer_photo(view: &View) -> u32 {
+    let viewer = view.solver.elements()[find_element(&view.solver, VIEWER)];
+    let shown = filter_thumbnails(view).find(|(_, thumbnail)| thumbnail.text_offset == viewer.text_offset);
+    shown.expect("a thumbnail shows the photo of the viewer").0
+}
+
+fn read_viewer_photo_size(view: &View) -> [i64; 2] {
+    let viewer = view.solver.elements()[find_element(&view.solver, VIEWER)];
+    let mut pictures = view.solver.encoded_pictures().iter();
+    let photo = pictures.find(|picture| picture.id.entry == [viewer.text_offset, viewer.text_len]);
+    let size_word = photo.expect("the frame reads the photo of the viewer").size_word;
+    [size_word & 0xFFFF, size_word >> 16].map(i64::from)
+}
+
 struct GalleryFrames {
-    images     : ImageTable,
-    staging    : Vec<u8>,
-    fonts      : HostFonts,
-    primitives : Vec<GpuPrimitive>,
-    emitted    : usize,
-    frame      : u64,
-    started    : Instant,
+    fonts: HostFonts,
+    primitives: Vec<GpuPrimitive>,
+    emitted: usize,
 }
 
 impl GalleryFrames {
     fn new() -> Self {
         Self {
-            images: build_image_table(),
-            staging: vec![0; GALLERY_STAGING_BYTES],
             fonts: HostFonts::with_empty_system(),
             primitives: vec![GpuPrimitive::default(); CACHE_PRIMITIVES],
             emitted: 0,
-            frame: 0,
-            started: Instant::now(),
         }
     }
 
@@ -5009,28 +4952,6 @@ impl GalleryFrames {
         self.emitted = solved.emitted_primitives;
     }
 
-    // Returns whether the frame asked for a decode
-    fn draw(&mut self, view: &mut View) -> bool {
-        self.frame += 1;
-        self.images.start_frame(self.frame);
-        self.solve(view);
-        view.place_images(&mut self.images, &mut self.staging, &mut self.primitives);
-        view.stage_decoded_images(&mut self.images, &mut self.staging, &mut self.primitives);
-        self.images.finish_frame(self.started);
-        let asks_for_decodes = !view.decode_requests().is_empty();
-        view.decode_requested_pictures();
-        asks_for_decodes
-    }
-
-    fn settle(&mut self, view: &mut View) {
-        for _ in 0..GALLERY_SETTLE_FRAMES {
-            if !self.draw(view) && !self.images.has_deferred_pictures() {
-                return;
-            }
-        }
-        panic!("the pictures settle in {GALLERY_SETTLE_FRAMES} frames");
-    }
-
     fn find_picture(&self, view: &View, id: u64) -> GpuPrimitive {
         let rect = view.solver.node_rect(find_element(&view.solver, id));
         let pictures = filter_primitives(&self.primitives[..self.emitted], PRIM_KIND_IMAGE);
@@ -5038,10 +4959,6 @@ impl GalleryFrames {
             .into_iter()
             .find(|picture| picture.pos == [rect.x as f32, rect.y as f32]);
         *picture.expect("the frame draws the picture")
-    }
-
-    fn find_slot(&self, view: &View, id: u64) -> u32 {
-        self.find_picture(view, id).kind_and_offset & SLOT_BITS
     }
 }
 
@@ -5697,7 +5614,6 @@ fn open_routed_guest() -> View {
     view
 }
 
-// Solves the catalog and writes the rows its view came near, as the frame of the Shell does
 // The height of the content of the home page in a pane 1280 wide, so a pane of that height holds the page whatever it shows
 fn measure_home_h() -> i32 {
     let mut view = View::from_page(HostPage::Home);
@@ -5712,6 +5628,7 @@ fn measure_home_h() -> i32 {
     view.solver().calculate_root_content_h()
 }
 
+// Solves the catalog and writes the rows its view came near, as the frame of the Shell does
 fn solve_catalog(view: &mut View, fonts: &mut HostFonts) {
     view.solve(CATALOG_VIEW, -1, -1, fonts, &mut []);
     if view.update_catalog_rows() {

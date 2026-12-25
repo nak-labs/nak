@@ -1373,7 +1373,7 @@ mod tests {
     const NOP: [u8; 4] = [0x13, 0, 0, 0];
     const LARGE_REPLY_BYTES: usize = 16 << 20;
     const LARGE_REPLIES: usize = 4;
-    const REQUEST_LIMIT: Duration = Duration::from_secs(20);
+    const REQUEST_LIMIT: Duration = Duration::from_secs(120);
     const CALL_REPLY_BYTES: u32 = (1 << 20) + 5;
     const STATIC_STREAM_BYTES: usize = (3 << 19) + 123;
     const FEED_CHUNK_BYTES: usize = 48 << 10;

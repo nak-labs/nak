@@ -2261,7 +2261,7 @@ pub(crate) mod tests {
         let mut state = read_settings(&dir);
         assert_eq!(
             state.banner().unwrap(),
-            "Invalid value in settings.cfg, default used for wheel_lines=20, scrollbar_track=left"
+            format!("{INVALID_VALUE_WARNING} wheel_lines=20, scrollbar_track=left")
         );
         assert!(state.has_known_keys());
         state.apply_action(SettingsAction::ScrollByPage);
@@ -2269,7 +2269,7 @@ pub(crate) mod tests {
         assert!(state.values.always_shows_address_bar);
         assert_eq!(
             state.banner().unwrap(),
-            "Invalid value in settings.cfg, default used for wheel_lines=20"
+            format!("{INVALID_VALUE_WARNING} wheel_lines=20")
         );
         state.apply_action(SettingsAction::ResetToDefaults);
         assert_eq!(fs::read_to_string(&path).unwrap(), "# mine\nfuture_key=1\n");
@@ -2296,7 +2296,7 @@ pub(crate) mod tests {
         assert!(state.values.checks_updates);
         assert_eq!(
             state.banner().unwrap(),
-            "Invalid value in settings.cfg, default used for check_updates=maybe"
+            format!("{INVALID_VALUE_WARNING} check_updates=maybe")
         );
     }
 
@@ -2384,7 +2384,7 @@ pub(crate) mod tests {
         assert_eq!(read_zoom(&state.values), (100, 100, true));
         assert_eq!(
             state.banner().unwrap(),
-            "Invalid value in settings.cfg, default used for default_zoom=105, ui_zoom=0, ctrl_wheel_zoom=maybe"
+            format!("{INVALID_VALUE_WARNING} default_zoom=105, ui_zoom=0, ctrl_wheel_zoom=maybe")
         );
 
         let text = format!("default_zoom={smallest}\nui_zoom={largest}\nctrl_wheel_zoom=off\n");
@@ -2417,7 +2417,7 @@ pub(crate) mod tests {
         assert!(state.values.search_url.is_none());
         assert_eq!(
             state.banner().unwrap(),
-            "Invalid value in settings.cfg, default used for default_search_url=https://find.example"
+            format!("{INVALID_VALUE_WARNING} default_search_url=https://find.example")
         );
 
         fs::write(&path, "default_search_url=nak://find.example\n").unwrap();
@@ -2461,7 +2461,9 @@ pub(crate) mod tests {
         assert_eq!(state.values.app_theme, AppTheme::Off);
         assert_eq!(
             state.banner().unwrap(),
-            "Invalid value in settings.cfg, default used for close_last_view=sometimes, address_bar=maybe, symbol_fetch=never, theme=sepia, app_theme=sepia"
+            format!(
+                "{INVALID_VALUE_WARNING} close_last_view=sometimes, address_bar=maybe, symbol_fetch=never, theme=sepia, app_theme=sepia"
+            )
         );
 
         fs::write(&path, "theme=system\n").unwrap();

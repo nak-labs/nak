@@ -1,7 +1,6 @@
 #![cfg_attr(not(test), allow(dead_code, reason = "a fuzz build uses part of the assembler"))]
 #![expect(clippy::unwrap_used, reason = "a test or a fuzz body reports a finding by panicking")]
 
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::LazyLock;
 
 use ed25519_dalek::{Signer, SigningKey};
@@ -14,6 +13,8 @@ use nak_abi::nak_file::{MIN_FRAME_ARENA_BYTES, NAK_MAGIC, NakHeader, OS_PAGE_BYT
 
 pub(crate) const TEST_KEY: [u8; 32] = [0x15; 32];
 pub(crate) const HEADER_BYTES: usize = size_of::<NakHeader>();
+// The odd factor of FxHash
+const HASH_FACTOR: u64 = 0x517C_C1B7_2722_0A95;
 static TEST_SIGNING_KEY: LazyLock<SigningKey> = LazyLock::new(|| SigningKey::from_bytes(&TEST_KEY));
 
 // Mini `rv32im` assembler, cross-checked against LLVM golden words in `interpreter::tests`.
@@ -178,30 +179,73 @@ pub(crate) const fn ret() -> u32 {
 pub(super) struct GuestRun {
     pub(super) result: Result<u32, GuestFault>,
     pub(super) registers: [u32; 32],
-    memory: u64,
+    /// A hash of each writable section.
+    memory: Vec<u64>,
 }
 
-pub(super) fn run_engine(
-    nak: &VerifiedNak<'_>,
-    fuel: u32,
-    call_guest: impl FnOnce(&mut Cpu, &mut MmuSandbox, u32, u32) -> Result<u32, GuestFault>,
-) -> GuestRun {
-    let (mut mem, mut cpu) = (MmuSandbox::new(nak).unwrap(), Cpu::new(nak));
-    let l = mem.layout;
-    let pages = [l.stack_offset, l.frame_arena_offset];
-    let pattern: Vec<u8> = (0..OS_PAGE_BYTES).map(|byte| (byte * 0x9D) as u8).collect();
-    for offset in pages {
-        mem.store_bytes(offset, &pattern).unwrap();
+/// Runs one image any number of times in one sandbox, whose writable sections get their first bytes back before each
+/// run. A sandbox for each run spends most of its time on the calls that reserve and release its Arena.
+pub(super) struct EngineRunner<'a> {
+    nak: &'a VerifiedNak<'a>,
+    mem: MmuSandbox,
+    sections: Vec<WritableSection>,
+}
+
+struct WritableSection {
+    offset: u32,
+    first_bytes: Vec<u8>,
+}
+
+impl<'a> EngineRunner<'a> {
+    pub(super) fn new(nak: &'a VerifiedNak<'a>) -> Self {
+        let mem = MmuSandbox::new(nak).unwrap();
+        let l = mem.layout;
+        let pattern: Vec<u8> = (0..OS_PAGE_BYTES).map(|byte| (byte * 0x9D) as u8).collect();
+        let data_len = l.data_bss_size.next_multiple_of(OS_PAGE_BYTES);
+        let sections = [
+            (l.stack_offset, l.stack_top - l.stack_offset, &pattern[..]),
+            (l.frame_arena_offset, l.frame_arena_size, &pattern),
+            (l.data_offset, data_len, nak.envelope.data),
+            (l.heap_offset, l.heap_size, &[]),
+        ];
+        let sections = (sections.into_iter())
+            .filter(|&(_, len, _)| len != 0)
+            .map(|(offset, len, start)| {
+                let mut first_bytes = start.to_vec();
+                first_bytes.resize(len as usize, 0);
+                WritableSection { offset, first_bytes }
+            })
+            .collect();
+        Self { nak, mem, sections }
     }
-    let result = call_guest(&mut cpu, &mut mem, l.frame_arena_offset, fuel);
-    let mut memory = DefaultHasher::new();
-    for offset in pages.into_iter().chain([l.data_offset]) {
-        mem.load::<{ OS_PAGE_BYTES as usize }>(offset).ok().hash(&mut memory);
+
+    pub(super) fn run(
+        &mut self,
+        fuel: u32,
+        call_guest: impl FnOnce(&mut Cpu, &mut MmuSandbox, u32, u32) -> Result<u32, GuestFault>,
+    ) -> GuestRun {
+        for section in &self.sections {
+            self.mem.store_bytes(section.offset, &section.first_bytes).unwrap();
+        }
+        let mut cpu = Cpu::new(self.nak);
+        let a0 = self.mem.layout.frame_arena_offset;
+        let result = call_guest(&mut cpu, &mut self.mem, a0, fuel);
+        GuestRun {
+            result,
+            registers: cpu.registers,
+            memory: self.sections.iter().map(|section| self.hash_section(section)).collect(),
+        }
     }
-    GuestRun {
-        result,
-        registers: cpu.registers,
-        memory: memory.finish(),
+
+    // Each step maps two hashes to two hashes, so one changed word always changes the hash of its section
+    fn hash_section(&self, section: &WritableSection) -> u64 {
+        let pages = (section.first_bytes.len() as u32) / OS_PAGE_BYTES;
+        (0..pages).fold(0, |hash, page| {
+            let bytes: [u8; OS_PAGE_BYTES as usize] = self.mem.load(section.offset + page * OS_PAGE_BYTES).unwrap();
+            (bytes.as_chunks().0.iter()).fold(hash, |hash: u64, &word| {
+                (hash.rotate_left(5) ^ u64::from_le_bytes(word)).wrapping_mul(HASH_FACTOR)
+            })
+        })
     }
 }
 

@@ -1166,6 +1166,7 @@ mod tests {
     use std::mem::offset_of;
     use std::path::Path;
     use std::process::Command;
+    use std::sync::Once;
 
     use super::*;
     use crate::asset_index::{AssetEntry, encode_asset_index, verify_asset_index};
@@ -1751,21 +1752,24 @@ mod tests {
     }
 
     fn build_guests() {
-        let output = Command::new(env!("CARGO"))
-            .current_dir(GUESTS_DIR)
-            .args(["build", "--release", "--offline"])
-            .env("CARGO_INCREMENTAL", "0")
-            .env_remove("CARGO_TARGET_DIR")
-            .env_remove("RUSTFLAGS")
-            .env_remove("CARGO_ENCODED_RUSTFLAGS")
-            .env_remove("CARGO_BUILD_TARGET")
-            .output()
-            .expect("spawn cargo for the guests workspace");
-        assert!(
-            output.status.success(),
-            "guest build failed\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        static BUILD_GUESTS: Once = Once::new();
+        BUILD_GUESTS.call_once(|| {
+            let output = Command::new(env!("CARGO"))
+                .current_dir(GUESTS_DIR)
+                .args(["build", "--release", "--offline", "--bin", "hello", "--bin", "crash"])
+                .env("CARGO_INCREMENTAL", "0")
+                .env_remove("CARGO_TARGET_DIR")
+                .env_remove("RUSTFLAGS")
+                .env_remove("CARGO_ENCODED_RUSTFLAGS")
+                .env_remove("CARGO_BUILD_TARGET")
+                .output()
+                .expect("spawn cargo for the guests workspace");
+            assert!(
+                output.status.success(),
+                "guest build failed\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        });
     }
 
     fn read_guest_elf(name: &str) -> Vec<u8> {

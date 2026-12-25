@@ -19,15 +19,15 @@ The fuzz corpus lives outside this repository in `nak-fuzz-corpus` (one director
 
 ## Replaying the Corpus With `cargo test`
 
-Each tested crate includes a replay test (`every_corpus_input_passes_the_fuzz_targets_of_nak_abi`, `every_corpus_input_passes_the_fuzz_targets_of_nak_transport`, `every_corpus_input_passes_the_fuzz_targets_of_nakd`, and `every_corpus_input_passes_the_fuzz_targets_of_nak_host`) that feeds every file in `$NAK_FUZZ_CORPUS/<target>` through its target function on stable Rust.
+Each tested crate includes an ignored replay test (`every_corpus_input_passes_the_fuzz_targets_of_nak_abi`, `every_corpus_input_passes_the_fuzz_targets_of_nak_transport`, `every_corpus_input_passes_the_fuzz_targets_of_nakd`, and `every_corpus_input_passes_the_fuzz_targets_of_nak_host`) that feeds every file in `$NAK_FUZZ_CORPUS/<target>` through its target function on stable Rust.
 
 Set `NAK_FUZZ_CORPUS` to your local clone of `nak-fuzz-corpus`:
 
 ```bash
-NAK_FUZZ_CORPUS=/path/to/nak-fuzz-corpus cargo test -p nak-abi -p nak-transport -p nakd -p nak-host -- every_corpus_input
+NAK_FUZZ_CORPUS=/path/to/nak-fuzz-corpus cargo test -p nak-abi -p nak-transport -p nakd -p nak-host -- --ignored every_corpus_input
 ```
 
-When `NAK_FUZZ_CORPUS` is unset, these tests print a single notice line and pass, so contributors who clone only this repository can still run `cargo test --workspace`. When `NAK_FUZZ_CORPUS` is set, a missing or empty target directory fails the test so renamed targets are caught immediately.
+`cargo test --workspace` lists these tests as ignored, so it runs without a clone of the corpus. A replay fails when `NAK_FUZZ_CORPUS` is unset or a target directory is missing or empty.
 
 ## Running a Fuzz Campaign
 

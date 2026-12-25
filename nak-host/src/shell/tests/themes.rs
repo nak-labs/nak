@@ -445,6 +445,7 @@ fn a_wrong_or_deleted_theme_file_leaves_the_default_theme_and_a_line_that_names_
     let padded_to = |bytes: usize| format!("{DUSK_FILE}#{}", "#".repeat(bytes - DUSK_FILE.len() - 1));
     let valid = || DUSK_FILE.as_bytes().to_vec();
     let too_big = padded_to(MAX_THEME_FILE_BYTES + 1).into_bytes();
+    let size_reason = format!("larger than {MAX_THEME_FILE_BYTES} bytes");
     let without_hash = DUSK_FILE.replace("bg=#", "bg=").into_bytes();
     let not_utf8 = [DUSK_FILE.as_bytes(), &[0xFF]].concat();
     #[rustfmt::skip]
@@ -453,7 +454,7 @@ fn a_wrong_or_deleted_theme_file_leaves_the_default_theme_and_a_line_that_names_
         (".theme",         valid(),      "file name accepts only letters, digits, - and _"),
         ("slate.theme",    valid(),      "id matches a built-in theme"),
         ("System.theme",   valid(),      "id matches a built-in theme"),
-        ("big.theme",      too_big,      "larger than 8192 bytes"),
+        ("big.theme",      too_big,      size_reason.as_str()),
         ("red.theme",      without_hash, "bg is not a hex color"),
         ("bytes.theme",    not_utf8,     "text is not UTF-8"),
         ("dusk.theme.txt", valid(),      "rename to end with .theme"),
@@ -530,7 +531,7 @@ fn a_wrong_or_deleted_theme_file_leaves_the_default_theme_and_a_line_that_names_
     assert_eq!(settings.file_themes.len(), MAX_THEME_FILES);
     assert_eq!(
         settings.refused_themes,
-        ["Skipped remaining files past the 64-file limit"]
+        [format!("Skipped remaining files past the {MAX_THEME_FILES}-file limit")]
     );
 }
 
@@ -1342,8 +1343,10 @@ fn ctrl_z_and_ctrl_y_step_the_theme_under_edit_change_by_change_after_the_text_o
     let field = read_draft_row(shell.view(0), selection_slot).field;
     click_view_element(&mut shell, &mut buffers, field);
     let typed = "#11223344";
+    let now = Instant::now();
     for end in 1..=typed.len() {
         shell.edit_focused_text(|edit| {
+            edit.note_input_time(now);
             edit.insert(&typed[end - 1..end]);
             true
         });

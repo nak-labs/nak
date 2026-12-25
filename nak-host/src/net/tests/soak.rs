@@ -17,7 +17,6 @@ use super::*;
 const SOAK_TIME: Duration = Duration::from_secs(1);
 const DRAIN_WAIT: Duration = Duration::from_secs(30);
 const STOP_WAIT: Duration = Duration::from_secs(15);
-const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_IN_FLIGHT: usize = 160;
 const RESULT_WAIT: Duration = Duration::from_millis(5);
 const STREAM_PIECES: usize = 24;

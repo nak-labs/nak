@@ -18,7 +18,7 @@ use crate::net::test_support::{bind_silent_port, build_host_pin, build_pin};
 use crate::net::{KeySource, NetEventKind};
 use crate::sandbox::test_support::TEST_KEY;
 
-use tcp_peer::{ClientRig, SECS_PER_DAY, TcpPeer};
+use tcp_peer::{ClientRig, SECS_PER_DAY, TcpPeer, WAIT_TURNS};
 
 mod calls;
 mod hostile;
@@ -168,6 +168,20 @@ fn a_server_silent_on_both_transports_fails_the_load_as_unanswered_when_the_tcp_
     rig.now = started + FALLBACK_DELAY + HANDSHAKE_TIMEOUT;
     rig.turn_without_events();
     assert_eq!(rig.take_results(), [(1, Err(LoadError::Unanswered))]);
+}
+
+#[test]
+fn a_cancelled_load_leaves_without_a_result() {
+    let mut rig = ClientRig::start(Instant::now());
+    let started = rig.now;
+    rig.race_to_peer();
+    rig.net_loop.cancel_job(1);
+    rig.add_job(2);
+    for at in [FALLBACK_DELAY, FALLBACK_DELAY + HANDSHAKE_TIMEOUT] {
+        rig.now = started + at;
+        rig.turn_without_events();
+    }
+    assert_eq!(rig.take_results(), [(2, Err(LoadError::Unanswered))]);
 }
 
 // Catches a server that accepts TCP and stalls in TLS reported as a server that did not answer
@@ -742,7 +756,7 @@ fn connect_live(net_loop: &mut NetLoop, address: SocketAddr, jobs: Vec<Job>) -> 
 /// Runs turns on real readiness until every live connection holds the delegation of its server.
 fn complete_handshakes(net_loop: &mut NetLoop) {
     let mut events = Events::with_capacity(EVENT_CAPACITY);
-    for _ in 0..1000 {
+    for _ in 0..WAIT_TURNS {
         let is_connected = net_loop
             .origins
             .values()
@@ -764,7 +778,7 @@ fn complete_handshakes(net_loop: &mut NetLoop) {
 fn wait_unread(net_loop: &mut NetLoop, token: Token, len: usize) {
     let mut events = Events::with_capacity(EVENT_CAPACITY);
     let mut buffer = vec![0; len];
-    for _ in 0..1000 {
+    for _ in 0..WAIT_TURNS {
         let unread = find_tcp(&mut net_loop.origins, token)
             .unwrap()
             .peek_unread_len(&mut buffer);
@@ -781,7 +795,7 @@ fn wait_unread(net_loop: &mut NetLoop, token: Token, len: usize) {
 
 fn wait_udp_readable(net_loop: &mut NetLoop) {
     let mut events = Events::with_capacity(EVENT_CAPACITY);
-    for _ in 0..1000 {
+    for _ in 0..WAIT_TURNS {
         net_loop
             .poll
             .poll(&mut events, Some(Duration::from_millis(10)))

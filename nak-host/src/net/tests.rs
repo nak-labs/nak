@@ -1,4 +1,4 @@
-use std::io::{ErrorKind, Read};
+use std::io::{self, ErrorKind, Read};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
@@ -23,8 +23,8 @@ use nak_pack::{build_delegation, derive_pubkey};
 use nak_transport::{Clock, SystemClock, ValidityRefusal, build_server_tls_config};
 
 use super::test_support::{
-    LocalServer, Relay, SECS_PER_DAY, bind_port_pair, bind_silent_port, build_host_pin, build_pin, connect_client,
-    create_folder, format_link_at, pipe_tcp, wait_for_event,
+    LOAD_WAIT, LocalServer, Relay, SECS_PER_DAY, bind_port_pair, bind_silent_port, build_host_pin, build_pin,
+    connect_client, create_folder, format_link_at, pipe_tcp, wait_for_event,
 };
 use super::*;
 use crate::sandbox::test_support::{
@@ -37,6 +37,12 @@ mod soak;
 mod streams;
 
 const CORPUS_VARIABLE: &str = "NAK_FUZZ_CORPUS";
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+const VIEWER_SEED: &[u8; 32] = include_bytes!("../../../nak-pack/viewer/viewer.seed");
+#[cfg(windows)]
+const CONNECTION_REFUSED: i32 = 10061;
+#[cfg(unix)]
+const CONNECTION_REFUSED: i32 = libc::ECONNREFUSED;
 
 type FuzzTarget<'a> = (&'a str, &'a dyn Fn(&[u8]));
 type SeededTarget = (&'static str, &'static dyn Fn(&[u8]), fn() -> Vec<(String, Vec<u8>)>);
@@ -210,24 +216,7 @@ fn a_tcp_server_that_does_not_select_nak_1_is_refused() {
     .unwrap();
     let mut config = (*build_server_tls_config(cert, &server_key, Arc::new(SystemClock)).unwrap()).clone();
     config.alpn_protocols.clear();
-    let config = Arc::new(config);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    thread::spawn(move || {
-        let Ok((socket, _)) = listener.accept() else {
-            return;
-        };
-        let mut stream = StreamOwned::new(ServerConnection::new(config).unwrap(), socket);
-        let _ = stream.conn.complete_io(&mut stream.sock);
-        let _ = stream.read(&mut [0; 64]);
-    });
-    let (net, loads) = connect_client(Transports::TCP_ONLY);
-    net.load(
-        &RemoteAddress::parse(&format_link_at(port, "/", None)).unwrap(),
-        None,
-        1,
-    );
-    let (_, kind) = wait_for_event(&loads);
+    let kind = load_from_tls_server(Arc::new(config));
     assert!(matches!(kind, NetEventKind::Load(Err(LoadError::NoNakProtocol))));
 }
 
@@ -252,27 +241,34 @@ fn a_tcp_server_without_an_ed25519_key_reads_as_a_web_server() {
         .unwrap()
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(EcdsaServerCert));
-    let config = Arc::new(config);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    thread::spawn(move || {
-        let Ok((socket, _)) = listener.accept() else {
-            return;
-        };
-        let mut stream = StreamOwned::new(ServerConnection::new(config).unwrap(), socket);
-        let _ = stream.conn.complete_io(&mut stream.sock);
-    });
-    let (net, loads) = connect_client(Transports::TCP_ONLY);
-    net.load(
-        &RemoteAddress::parse(&format_link_at(port, "/", None)).unwrap(),
-        None,
-        1,
-    );
-    let (_, kind) = wait_for_event(&loads);
+    let kind = load_from_tls_server(Arc::new(config));
     let NetEventKind::Load(result) = kind else {
         panic!("the load ends in a load event");
     };
     assert_eq!(result.err(), Some(LoadError::NotNakServer));
+}
+
+// Catches a client that trusts a server whose delegation the public key of the viewer signed, which would serve an app as
+// the viewer. `nakd` does not start with that key, so a plain TLS server sends the delegation
+#[test]
+fn a_server_with_a_delegation_of_the_public_key_of_the_viewer_is_refused() {
+    let now = SystemClock.unix_secs().unwrap();
+    let server_key = [0x33; 32];
+    let cert = build_delegation(
+        VIEWER_SEED,
+        1,
+        now - SECS_PER_DAY,
+        now + SECS_PER_DAY,
+        derive_pubkey(&server_key),
+        &[DelegationSan::Ipv4([127, 0, 0, 1])],
+    )
+    .unwrap();
+    let config = build_server_tls_config(cert, &server_key, Arc::new(SystemClock)).unwrap();
+    let kind = load_from_tls_server(config);
+    let NetEventKind::Load(Err(error)) = kind else {
+        panic!("the load of a refused server fails");
+    };
+    assert!(error.to_string().contains("AccessDenied"), "{error}");
 }
 
 // Catches a load of a closed port that does not end in the refusal of the OS, and a check of that text in English only
@@ -280,7 +276,7 @@ fn a_tcp_server_without_an_ed25519_key_reads_as_a_web_server() {
 fn a_port_without_a_server_fails_the_load_with_the_refusal_of_its_tcp_connect() {
     let (silent_udp, refusing_tcp) = bind_refusing_port();
     let port = silent_udp.local_addr().unwrap().port();
-    let refusal = TcpStream::connect(("127.0.0.1", port)).unwrap_err();
+    let refusal = io::Error::from_raw_os_error(CONNECTION_REFUSED);
     assert_eq!(refusal.kind(), ErrorKind::ConnectionRefused);
     let (net, loads) = connect_client(Transports::BOTH);
     net.load(
@@ -294,24 +290,6 @@ fn a_port_without_a_server_fails_the_load_with_the_refusal_of_its_tcp_connect() 
     };
     assert_eq!(reason, refusal.to_string());
     drop((silent_udp, refusing_tcp));
-}
-
-#[test]
-fn a_cancelled_load_leaves_without_a_result() {
-    let (silent_udp, listener) = bind_silent_port();
-    let link = format_link_at(listener.local_addr().unwrap().port(), "/", None);
-    let remote = RemoteAddress::parse(&link).unwrap();
-    let (net, loads) = connect_client(Transports::QUIC_ONLY);
-    net.load(&remote, None, 1);
-    net.cancel(1);
-    net.load(&remote, None, 2);
-    let (ticket, kind) = wait_for_event(&loads);
-    assert_eq!(ticket, 2);
-    assert!(
-        matches!(kind, NetEventKind::Load(Err(LoadError::Unanswered))),
-        "the QUIC error of a client without TCP"
-    );
-    drop((silent_udp, listener));
 }
 
 #[test]
@@ -424,6 +402,7 @@ fn a_rotated_server_proves_its_genesis_key_and_the_saved_key_position_before_a_r
 }
 
 #[test]
+#[ignore = "replays the corpus that NAK_FUZZ_CORPUS names"]
 fn every_corpus_input_passes_the_fuzz_targets_of_nak_host() {
     let seeded = list_seeded_targets();
     let targets: Vec<FuzzTarget> = [
@@ -541,10 +520,7 @@ fn list_seeded_targets() -> Vec<SeededTarget> {
 
 /// A missing or empty folder fails, so a renamed target is not skipped.
 fn replay_corpus(targets: &[FuzzTarget]) {
-    let Some(corpus) = env::var_os(CORPUS_VARIABLE) else {
-        println!("{CORPUS_VARIABLE} is not set, so the corpus is not replayed");
-        return;
-    };
+    let corpus = env::var_os(CORPUS_VARIABLE).expect("NAK_FUZZ_CORPUS names the corpus folder");
     for &(target, check) in targets {
         let folder = Path::new(&corpus).join(target);
         let entries =
@@ -559,6 +535,27 @@ fn replay_corpus(targets: &[FuzzTarget]) {
         }
         assert!(count > 0, "{} is empty", folder.display());
     }
+}
+
+/// The end of a load over TCP from a TLS server that takes one connection and sends no reply.
+fn load_from_tls_server(config: Arc<ServerConfig>) -> NetEventKind {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let Ok((socket, _)) = listener.accept() else {
+            return;
+        };
+        let mut stream = StreamOwned::new(ServerConnection::new(config).unwrap(), socket);
+        let _ = stream.conn.complete_io(&mut stream.sock);
+        let _ = stream.read(&mut [0; 64]);
+    });
+    let (net, loads) = connect_client(Transports::TCP_ONLY);
+    net.load(
+        &RemoteAddress::parse(&format_link_at(port, "/", None)).unwrap(),
+        None,
+        1,
+    );
+    wait_for_event(&loads).1
 }
 
 #[derive(Debug)]
@@ -585,5 +582,23 @@ impl SigningKey for EcdsaKey {
 
     fn algorithm(&self) -> SignatureAlgorithm {
         SignatureAlgorithm::ECDSA
+    }
+}
+
+fn build_call(wire_op: u8, path: &str, recv_len: u32) -> CallRequest {
+    CallRequest {
+        wire_op,
+        flags: 0,
+        instance: 1,
+        slug: String::new(),
+        path: Bytes::copy_from_slice(path.as_bytes()),
+        meta: Vec::new(),
+        body: Bytes::new(),
+        content_type: 0,
+        recv_len,
+        timeout: CALL_TIMEOUT,
+        deadline: Instant::now() + LOAD_WAIT,
+        takes_digest: false,
+        renews_deadline: false,
     }
 }

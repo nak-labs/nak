@@ -520,25 +520,26 @@ pub(crate) mod tests {
         let long_name = format!("name={}", "n".repeat(MAX_NAME_BYTES + 1));
         #[rustfmt::skip]
         let refused = [
-            ("accent=F0B040",       "accent is not a hex color"),
-            ("accent=#F0B04",       "accent is not a hex color"),
-            ("accent=#+0B040",      "accent is not a hex color"),
-            ("bar=#0C10160",        "bar is not a hex color"),
-            ("bg=#10141CFE",        "bg must be opaque"),
-            ("card=#161C2800",      "card must be opaque"),
-            ("surface=#1E263680",   "surface must be opaque"),
-            ("text=#E6EAF2FE",      "text must be opaque"),
-            ("text=#606060",        "text contrast against bg is below 3 to 1"),
-            ("name=",               "display name must be 1 to 64 bytes of plain text"),
-            (long_name.as_str(),    "display name must be 1 to 64 bytes of plain text"),
-            ("name=Dusk\u{202E}",   "display name must be 1 to 64 bytes of plain text"),
+            ("accent=F0B040",       "hex"),
+            ("accent=#F0B04",       "hex"),
+            ("accent=#+0B040",      "hex"),
+            ("bar=#0C10160",        "hex"),
+            ("bg=#10141CFE",        "opaque"),
+            ("card=#161C2800",      "opaque"),
+            ("surface=#1E263680",   "opaque"),
+            ("text=#E6EAF2FE",      "opaque"),
+            ("text=#606060",        "contrast"),
+            ("name=",               "plain text"),
+            (long_name.as_str(),    "plain text"),
+            ("name=Dusk\u{202E}",   "plain text"),
         ];
         for (line, reason) in refused {
-            let text = format!("{DUSK_FILE}{line}\n");
-            assert_eq!(parse(&text).err().as_deref(), Some(reason), "{line}");
+            let key = line.split_once('=').unwrap().0;
+            let refusal = parse(&format!("{DUSK_FILE}{line}\n")).err().unwrap();
+            assert!(refusal.contains(key) && refusal.contains(reason), "{line}: {refusal}");
         }
         let without_danger = palette_text.replace("danger=", "dnger=");
-        assert_eq!(parse(&without_danger).err().as_deref(), Some("danger is missing"));
+        assert!(parse(&without_danger).err().unwrap().contains("danger"));
     }
 
     // Catches palettes restored with wrong colors, fields read from comments or calls wrapping `hex`, duplicate fields

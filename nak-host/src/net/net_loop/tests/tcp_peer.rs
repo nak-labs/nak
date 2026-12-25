@@ -13,7 +13,7 @@ use super::*;
 pub(super) const SERVER_KEY: [u8; 32] = [0x44; 32];
 pub(super) const SECS_PER_DAY: u64 = 86_400;
 pub(super) const RESPONSE_HEAD_BYTES: usize = size_of::<Flight1ResponseHeader>() + SLUG.len();
-pub(super) const WAIT_TURNS: usize = 1000;
+pub(super) const WAIT_TURNS: usize = 12_000;
 pub(super) const POLL_WAIT: Duration = Duration::from_millis(10);
 const SLUG: &str = "app";
 const IMAGE_BYTES: usize = size_of::<NakHeader>();

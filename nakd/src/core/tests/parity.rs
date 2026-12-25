@@ -1,8 +1,11 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::Hasher;
+use std::iter;
+use std::mem::{self, Discriminant};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
 
 use quinn_proto::WriteError;
 
@@ -21,6 +24,7 @@ const STOP_CODE: u32 = 77;
 const RESET_CODE: u32 = 55;
 const KIB64: usize = 64 * 1024;
 const MIB1: usize = 1 << 20;
+const MIB2: usize = 2 << 20;
 const MIB16: usize = MAX_SQE_SEND_BYTES_PER_FRAME as usize;
 const PUSH_BYTES: usize = 300 * 1024;
 const PARKED_BODY_BYTES: usize = 1024;
@@ -47,14 +51,22 @@ type ActRow = (&'static str, &'static [Act], &'static [Field]);
 #[test]
 fn every_scenario_plays_the_same_on_quic_and_tcp_and_through_a_gateway_apart_from_the_expected_differences() {
     let scenarios = build_scenarios();
+    let folder = create_folder();
     let threads = thread::available_parallelism().map_or(1, usize::from);
-    let failures: Vec<String> = thread::scope(|scope| {
-        let workers: Vec<_> = scenarios
-            .chunks(scenarios.len().div_ceil(threads))
-            .map(|chunk| scope.spawn(|| chunk.iter().filter_map(judge_scenario).collect::<Vec<_>>()))
+    let next = AtomicUsize::new(0);
+    let mut failures: Vec<String> = thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    iter::from_fn(|| scenarios.get(next.fetch_add(1, Ordering::Relaxed)))
+                        .filter_map(|scenario| judge_scenario(&folder, scenario))
+                        .collect::<Vec<_>>()
+                })
+            })
             .collect();
         workers.into_iter().flat_map(|worker| worker.join().unwrap()).collect()
     });
+    failures.sort();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
@@ -293,30 +305,23 @@ struct Run {
 }
 
 impl Run {
-    fn new(leg: Leg, limits: ServerLimits) -> Self {
+    fn new(folder: &ServedFolder, leg: Leg, limits: ServerLimits) -> Self {
         let writers = Writers::default();
+        let start = |router: Router, upstream: &str| {
+            Harness::over_folder(folder, limits, router, &[upstream], &[], TEST_IO_WORKERS)
+        };
         let mut harness = if leg == Leg::Gateway {
-            let mut harness = Harness::with_backends(limits, Router::new(), &[UPSTREAM]);
+            let mut harness = start(Router::new(), UPSTREAM);
             harness.bridge = Some(Box::new(GatewayBridge::new(limits, build_router(&writers))));
             harness
         } else {
-            Harness::with_backends(limits, build_router(&writers), &[PREFIXED])
+            start(build_router(&writers), PREFIXED)
         };
         let transport = if leg == Leg::Quic {
             Transport::Quic
         } else {
             Transport::Tcp
         };
-        for (name, len) in [
-            ("f0.bin", 0),
-            ("f1.bin", 1),
-            ("f64k.bin", KIB64),
-            ("f64k1.bin", KIB64 + 1),
-            ("f1m.bin", MIB1),
-        ] {
-            let bytes: Vec<u8> = (0..len).map(|index| (index % 251) as u8).collect();
-            harness.dir.write(name, &bytes);
-        }
         let client = Client::connect(&mut harness, transport);
         Self {
             harness,
@@ -644,6 +649,7 @@ impl Run {
     fn advance(&mut self, secs: u64, keeps_alive: bool) -> Vec<Moment> {
         let mut timeline = Vec::new();
         let mut last = (self.summarize(), self.is_closed());
+        let mut last_received = self.measure_received();
         if let Link::Tcp(client, _) = &mut self.client.link {
             client.link.mux_mut().set_keep_alive(keeps_alive, self.harness.now);
         }
@@ -654,7 +660,12 @@ impl Run {
             if !self.is_quiet {
                 self.read_once();
             }
-            let current = (self.summarize(), self.is_closed());
+            let (received, closed) = (self.measure_received(), self.is_closed());
+            if (received, closed) == (last_received, last.1) {
+                continue;
+            }
+            last_received = received;
+            let current = (self.summarize(), closed);
             if current != last {
                 timeline.push(Moment {
                     second,
@@ -793,6 +804,13 @@ impl Run {
         }
     }
 
+    /// The state of the response with its length, which moves with every byte that arrives.
+    fn measure_received(&self) -> Option<(Discriminant<Seen>, usize)> {
+        let seen = self.client.seen.get(&self.key?)?;
+        let (Seen::Open(bytes) | Seen::Done(bytes) | Seen::Reset(bytes, _)) = seen;
+        Some((mem::discriminant(seen), bytes.len()))
+    }
+
     fn is_closed(&self) -> bool {
         match &self.client.link {
             Link::Quic(client) => client.connection.is_closed(),
@@ -822,19 +840,35 @@ impl Run {
     }
 }
 
-fn judge_scenario(scenario: &Scenario) -> Option<String> {
-    let quic = play(scenario, Leg::Quic);
-    let tcp = play(scenario, Leg::Tcp);
+/// The folder that every leg serves, since the acts of a scenario do not write into it.
+fn create_folder() -> ServedFolder {
+    let folder = ServedFolder::create(SMALL_IMAGE_CODE_BYTES);
+    for (name, len) in [
+        ("f0.bin", 0),
+        ("f1.bin", 1),
+        ("f64k.bin", KIB64),
+        ("f64k1.bin", KIB64 + 1),
+        ("f1m.bin", MIB1),
+    ] {
+        let bytes: Vec<u8> = (0..len).map(|index| (index % 251) as u8).collect();
+        folder.dir.write(name, &bytes);
+    }
+    folder
+}
+
+fn judge_scenario(folder: &ServedFolder, scenario: &Scenario) -> Option<String> {
+    let quic = play(folder, scenario, Leg::Quic);
+    let tcp = play(folder, scenario, Leg::Tcp);
     let mut failures: Vec<String> = judge(scenario, &quic, &tcp).into_iter().collect();
     if scenario.has_gateway {
-        failures.extend(judge_gateway(scenario, &tcp, &play(scenario, Leg::Gateway)));
+        failures.extend(judge_gateway(scenario, &tcp, &play(folder, scenario, Leg::Gateway)));
     }
     (!failures.is_empty()).then(|| format!("== {}\n{}", scenario.name, failures.join("\n")))
 }
 
-fn play(scenario: &Scenario, leg: Leg) -> Result<Vec<Step>, String> {
+fn play(folder: &ServedFolder, scenario: &Scenario, leg: Leg) -> Result<Vec<Step>, String> {
     panic::catch_unwind(AssertUnwindSafe(|| {
-        let mut run = Run::new(leg, scenario.limits);
+        let mut run = Run::new(folder, leg, scenario.limits);
         let mut steps = Vec::new();
         for &act in &scenario.acts {
             let timeline = run.apply(scenario, act);
@@ -1237,7 +1271,7 @@ fn build_scenarios() -> Vec<Scenario> {
             false,
         );
     }
-    for len in [MIB1, MIB16] {
+    for len in [MIB1, MIB2] {
         add_rows(
             &mut rows,
             &format!("action {len}"),

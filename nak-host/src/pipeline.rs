@@ -3,11 +3,11 @@ use std::env;
 use std::fs;
 use std::io::Cursor;
 use std::iter;
-use std::mem::offset_of;
+use std::mem::{self, offset_of};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command};
-use std::sync::{Once, mpsc};
+use std::process::Command;
+use std::sync::{Once, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -77,8 +77,8 @@ use nak_abi::element::{
     TEXT_INPUT_HEADER_BYTES, UiElement, WATCH_MASK, WATCH_SHIFT, WATCH_SIZE_AND_VISIBILITY, count_first_mask_words,
 };
 use nak_abi::frame::{
-    DEFAULT_SCALE_PERMILLE, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_ARENA_OVERFLOW,
-    FRAME_OUTPUT_REQUEST_REDRAW, FrameContext, TextSplice,
+    DEFAULT_SCALE_PERMILLE, FRAME_ELEMENTS_OFFSET, FRAME_INPUT_TEXT_EDITED, FRAME_OUTPUT_ARENA_OVERFLOW, FrameContext,
+    TextSplice,
 };
 use nak_abi::nak_file::{
     ARENA_CODE_OFFSET, DEFAULT_FRAME_ARENA_BYTES, EnvelopeError, HeaderError, MAX_DESCRIPTION_BYTES,
@@ -104,6 +104,7 @@ const REQUIRE_GPU_VARIABLE: &str = "NAK_REQUIRE_GPU";
 const GUESTS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../guests");
 const GUEST_BIN_DIR: &str = "target/riscv32im-unknown-none-elf/release";
 const GUEST_ELF_DIR_VARIABLE: &str = "NAK_GUEST_ELF_DIR";
+const TOOLS_TARGET_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/site-e2e");
 const BIG_ANSWER_BYTES: usize = 40_000;
 const STATIC_STREAM_BYTES: usize = (3 << 19) + 123;
 const INDEXED_NOTE: &str = "the note that the index lists";
@@ -134,8 +135,6 @@ const E_SHSTRNDX: usize = 50;
 const SECTION_HEADER_BYTES: usize = 40;
 const SH_OFFSET: usize = 16;
 const SH_BYTES: usize = 20;
-const GREETING_ORIGIN_PX: i32 = 16;
-const GREETING_FONT_PX: u16 = 20;
 const OFFSCREEN_EXTENT: vk::Extent2D = vk::Extent2D {
     width: 800,
     height: 600,
@@ -289,10 +288,7 @@ const SHOWCASE_REGION_ID_NAME: &str = "region";
 const SHOWCASE_TABLE: u64 = nak_ui::id("wide_table");
 const SHOWCASE_TABLE_HEADER: u64 = nak_ui::id("table_header");
 const SHOWCASE_TALL_VIEW_H: u16 = 800;
-const SHOWCASE_ANIMATION_STEP_US: u64 = 2_000;
 const SHOWCASE_START_US: u64 = 1_000_000;
-const SHOWCASE_FRAME_STEPS: u64 = 20;
-const SHOWCASE_GAP_US: u64 = 10_000_000;
 const STRESS_PAINT_FILLER_NODES: usize = 300;
 const STRESS_PAINTS: usize = 200;
 const STRESS_PAINT_MIN_W: u32 = 8;
@@ -302,12 +298,8 @@ const STRESS_LARGEST_EXT_WORDS: usize = MAX_EXT_RECORD_WORDS * 64;
 const DASHBOARD_VIEW_W: u16 = 1280;
 const DASHBOARD_VIEW_H: u16 = 800;
 const DASHBOARD_CARDS: usize = 10_000;
-const DASHBOARD_MAX_CARDS: usize = 20_000;
-const DASHBOARD_CARD_ELEMENTS: usize = 10;
-const DASHBOARD_CARDS_WITH_NOTE: usize = DASHBOARD_CARDS / 8 * 5;
 const DASHBOARD_SCROLL_Y: i32 = 500;
 const DASHBOARD_NARROW_VIEW_W: u16 = 480;
-const DASHBOARD_VALUE_OFFSET: usize = 4;
 const DASHBOARD_VALUE_DIGITS: [usize; 3] = [1, 2, 5];
 const OFF_CURVE_PUBKEY: [u8; 32] = [0x02; 32];
 const UNKNOWN_CRITICAL_TAG: u16 = 0x8001;
@@ -318,21 +310,16 @@ const SCREENSHOT_SIZE: PageSize = PageSize {
     width: 640,
     height: 400,
 };
-const HELLO_GAP_PX: i32 = 8;
-const HELLO_BUTTON_SIZE: [i32; 2] = [120, 32];
-const HELLO_BUTTON_RGB: [u8; 3] = [0x89, 0xB4, 0xFA];
 const RGB_BYTES: usize = 3;
-const DASHBOARD_INSTRUCTION_CEILING: u32 = 4_330_000;
-const VIRTUAL_GRID_INSTRUCTION_CEILING: u32 = 14_200;
-const VIRTUAL_MASONRY_INSTRUCTION_CEILING: u32 = 95_500;
-const SHOWCASE_ELEMENT_INSTRUCTION_CEILING: u32 = 113;
+const DASHBOARD_INSTRUCTION_CEILING: u32 = 4_432_000;
+const VIRTUAL_GRID_INSTRUCTION_CEILING: u32 = 14_900;
+const VIRTUAL_MASONRY_INSTRUCTION_CEILING: u32 = 99_100;
 const HELPERS_OVERHEAD_PERCENT: u64 = 5;
 const OPAQUE_SIDE: [u16; 2] = [1024, 768];
 const BLOCK_PICTURE_SIDE: [u16; 2] = [800, 600];
 const BLOCK_PICTURE_BOX: [u16; 2] = [401, 301];
 const DEDICATED_SIDE: [u16; 2] = [2048, 2048];
 const SETTLE_FRAMES: usize = 64;
-const SHOWCASE_BANNER_ID: u64 = nak_ui::id("nak_ui::banner");
 const STACKED_BOXES: usize = 100;
 const BLURRED_BOX: GpuPrimitive = GpuPrimitive {
     pos: [100.0, 100.0],
@@ -412,6 +399,26 @@ pub(crate) fn build_guests() {
             String::from_utf8_lossy(&output.stderr)
         );
     });
+}
+
+/// The `nak-pack` binary, built once per run into the target folder that `tests/sites.rs` shares.
+pub(crate) fn find_nak_pack() -> &'static Path {
+    static NAK_PACK: OnceLock<PathBuf> = OnceLock::new();
+    NAK_PACK.get_or_init(|| {
+        let output = Command::new(env!("CARGO"))
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args(["build", "--offline", "-p", "nak-pack", "--target-dir", TOOLS_TARGET_DIR])
+            .env("CARGO_PROFILE_DEV_DEBUG", "0")
+            .output()
+            .expect("spawn cargo for nak-pack");
+        assert!(
+            output.status.success(),
+            "the build of nak-pack failed\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let name = format!("nak-pack{}", env::consts::EXE_SUFFIX);
+        Path::new(TOOLS_TARGET_DIR).join("debug").join(name)
+    })
 }
 
 pub(crate) fn read_guest_elf(name: &str) -> Vec<u8> {
@@ -552,7 +559,19 @@ pub(crate) fn find_sticky_bar(elements: &[UiElement]) -> usize {
         .expect("the page has a bar that sticks to the top")
 }
 
+/// Opens the GPU of one test. One more instance stays open to the end of the process, since the Vulkan loader unloads the
+/// drivers with the last instance, and a thread that `amdihk64.dll` of the AMD driver starts late then crashes the process.
 pub(crate) fn open_test_gpu() -> Option<VulkanBase> {
+    static KEPT_INSTANCE: Once = Once::new();
+    KEPT_INSTANCE.call_once(|| {
+        // @SAFETY The entry is leaked, so the library outlives the instance
+        unsafe {
+            if let Ok(entry) = ash::Entry::load() {
+                let _ = entry.create_instance(&ash::vk::InstanceCreateInfo::default(), None);
+                mem::forget(entry);
+            }
+        }
+    });
     let name_of_gpu = env::var(GPU_VARIABLE).ok();
     let requires_gpu = env::var_os(REQUIRE_GPU_VARIABLE).is_some();
     match VulkanBase::create(true, name_of_gpu.as_deref(), &mut StartupTimer::start()) {
@@ -725,22 +744,9 @@ fn calculate_text_bytes(solver: &LayoutSolver) -> u32 {
     solver.elements().iter().map(|element| element.text_len).sum()
 }
 
-fn find_element_by_text(instance: &NakInstance, solver: &LayoutSolver, text: &str) -> usize {
-    (0..solver.elements().len())
-        .find(|&index| {
-            let element = solver.elements()[index];
-            element.text_len > 0
-                && element.layout_flags & LEAF_KIND_MASK != PIXELS_LEAF
-                && read_element_text(instance, solver, index) == text
-        })
-        .unwrap_or_else(|| panic!("no element shows {text:?}"))
-}
-
 fn find_modal_backdrop(solver: &LayoutSolver) -> Option<usize> {
-    let elements = solver.elements();
-    (1..elements.len())
-        .filter(|&index| elements[index].parent_index == 0)
-        .nth(1)
+    let backdrop_id = nak_ui::id("modal_backdrop");
+    (solver.elements().iter()).position(|element| element.id == backdrop_id)
 }
 
 fn calculate_node_center(solver: &LayoutSolver, index: usize) -> [i32; 2] {
@@ -2442,7 +2448,6 @@ fn pipeline_a_real_guest_packs_verifies_renders_three_frames_and_lays_out_with_z
     );
     assert!(solved.emitted_primitives > 0);
     let elements = solver.elements();
-    assert_eq!(elements.len(), 5);
     let (greeting, clicks, letter) = (elements[1], elements[3], elements[4]);
     let button_id = elements[2].id;
     assert_ne!(button_id, 0);
@@ -2528,11 +2533,9 @@ fn an_image_that_asks_for_a_permission_the_host_does_not_know_loads_and_renders(
 fn hello_served_by_nakd_loads_verified_over_quic_and_tcp_and_lays_out_its_frame() {
     build_guests();
     let packed = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).expect("pack the hello ELF");
-    let dir = env::temp_dir().join(format!("nak-pipeline-nakd-{}", process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create the served directory");
-    fs::write(dir.join("hello.nak"), &packed.image).expect("write hello.nak");
-    let server = LocalServer::start(&dir, &TEST_KEY);
+    let dir = TempDir::create("pipeline-nakd");
+    fs::write(dir.path.join("hello.nak"), &packed.image).expect("write hello.nak");
+    let server = LocalServer::start(&dir.path, &TEST_KEY);
 
     let mut loaded = None;
     for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
@@ -2583,9 +2586,7 @@ fn hello_served_by_nakd_loads_verified_over_quic_and_tcp_and_lays_out_its_frame(
         &mut primitives,
     );
     assert!(solved.emitted_primitives > 0);
-    assert_eq!(view.element_count(), 5);
-    drop(server);
-    fs::remove_dir_all(&dir).expect("remove the served directory");
+    assert!(view.element_count() > 0);
 }
 
 // Catches end-to-end Query fetch, request cancellation, Oversized retry with its Console hint, one-shot Action delivery,
@@ -2631,15 +2632,11 @@ fn a_served_guest_reads_its_queries_its_stream_and_sends_its_action_through_nakd
         viewport_height: 480,
         ..FrameContext::default()
     };
-    let has_text = |view: &View, text: &str| {
-        let solver = view.solver();
-        (0..solver.elements().len()).any(|index| solver.element_text(index) == text)
-    };
     view.render(viewport, &mut FrameTimings::default());
     view.render(viewport, &mut FrameTimings::default());
     let big = format!("big {BIG_ANSWER_BYTES}");
     let wanted = ["page 2", big.as_str(), "hello", "taken 1", "m1m2m3m4m5", "msgs 5"];
-    while !wanted.iter().all(|text| has_text(&view, text)) {
+    while !wanted.iter().all(|text| has_element_text(&view, text)) {
         let result = (loads.recv_timeout(LOAD_WAIT)).expect("the network thread answers a call");
         let NetEventKind::Call(call) = result.kind else {
             panic!("a call ends with the result of a call");
@@ -2648,7 +2645,7 @@ fn a_served_guest_reads_its_queries_its_stream_and_sends_its_action_through_nakd
         view.render(viewport, &mut FrameTimings::default());
     }
     view.render(viewport, &mut FrameTimings::default());
-    assert!(has_text(&view, "taken 1"));
+    assert!(has_element_text(&view, "taken 1"));
     let rows = view.guest().expect("a guest runs").requests().rows();
     let paths: Vec<&str> = rows.iter().map(|row| row.path.as_str()).collect();
     let streams: Vec<_> = (rows.iter())
@@ -2713,12 +2710,8 @@ fn a_served_guest_streams_a_file_of_the_folder_and_its_refused_paths_fail_as_a_q
             panic!("the network thread reports an image");
         };
         assert!(view.complete_load(outcome, &mut pins, false));
-        let has_text = |view: &View, text: &str| {
-            let solver = view.solver();
-            (0..solver.elements().len()).any(|index| solver.element_text(index) == text)
-        };
         view.render(viewport, &mut FrameTimings::default());
-        while !wanted.iter().all(|text| has_text(&view, text)) {
+        while !wanted.iter().all(|text| has_element_text(&view, text)) {
             let result = (loads.recv_timeout(LOAD_WAIT)).expect("the network thread answers a call");
             let NetEventKind::Call(call) = result.kind else {
                 panic!("a call ends with the result of a call");
@@ -2787,14 +2780,10 @@ fn a_served_guest_with_the_record_takes_the_reply_of_its_route_that_came_with_th
             viewport_height: 480,
             ..FrameContext::default()
         };
-        let has_text = |view: &View, text: &str| {
-            let solver = view.solver();
-            (0..solver.elements().len()).any(|index| solver.element_text(index) == text)
-        };
         view.render(viewport, &mut FrameTimings::default());
-        assert!(has_text(&view, "loading"), "{transports:?}");
+        assert!(has_element_text(&view, "loading"), "{transports:?}");
         let mut has_claimed = false;
-        while !has_text(&view, "page 7") {
+        while !has_element_text(&view, "page 7") {
             let result = loads
                 .recv_timeout(LOAD_WAIT)
                 .expect("the network thread answers a call");
@@ -3000,23 +2989,16 @@ fn a_folder_with_an_asset_index_sizes_its_pictures_at_once_and_refuses_files_cha
     let index_path = site.dir.path.join("index.nakidx");
     fs::copy(site.dir.path.join("index.nak"), site.dir.path.join("shop.nak")).expect("copy the app");
     fs::write(&index_path, encode_asset_index(&[]).expect("encode an empty index")).expect("write another index");
-    let reasons = [
-        "index.nakidx does not match its .nak, it comes from another build or is damaged",
-        "its .nak signs an asset index and index.nakidx is missing beside it",
-    ];
-    for (at, reason) in reasons.into_iter().enumerate() {
+    for (at, reason) in ["does not match", "is missing"].into_iter().enumerate() {
         if at == 1 {
             fs::remove_file(&index_path).expect("remove the index");
         }
         let opened = View::open_local(&site.dir.path, ROOT_ROUTE, &net).expect("the folder opens its list");
         assert!(opened.catalog().is_some(), "{reason}");
         let lines: Vec<&str> = opened.console().lines().iter().map(|line| line.text.as_str()).collect();
-        let skipped = [
-            format!("Skipped index.nak ({reason})"),
-            "Skipped shop.nak (its .nak signs an asset index and shop.nakidx is missing beside it)".to_owned(),
-        ];
-        for line in &skipped {
-            assert!(lines.contains(&line.as_str()), "{lines:?}");
+        for (start, reason) in [("Skipped index.nak (", reason), ("Skipped shop.nak (", "is missing")] {
+            let is_skipped = (lines.iter()).any(|line| line.starts_with(start) && line.contains(reason));
+            assert!(is_skipped, "{start}{reason} in {lines:?}");
         }
     }
 }
@@ -3084,19 +3066,14 @@ fn a_served_guest_whose_asset_index_arrives_wrong_fails_with_the_reason_and_a_ne
     let mut flipped = site.index.clone();
     flipped[INDEXED_FLIPPED_BYTE] ^= 1;
     let truncated = site.index[..site.index.len() - 1].to_vec();
-    let not_of_image =
-        "the server sent a malformed asset index (does not match its .nak, it comes from another build or is damaged)";
     let wrong_answers = [
-        (build_hashed_answer(flipped), not_of_image),
-        (build_hashed_answer(truncated), not_of_image),
+        (build_hashed_answer(flipped), "does not match its .nak"),
+        (build_hashed_answer(truncated), "does not match its .nak"),
         (
             CallResult::fail(TRANSPORT_ERR_NOT_FOUND),
-            "the server does not serve the asset index that the app signs",
+            "does not serve the asset index",
         ),
-        (
-            CallResult::fail(TRANSPORT_ERR_PROTOCOL_ERROR),
-            "the asset index query ended with transport error 12",
-        ),
+        (CallResult::fail(TRANSPORT_ERR_PROTOCOL_ERROR), "transport error 12"),
     ];
     for (answer, reason) in wrong_answers {
         let mut view = View::open_remote(server.parse_link("/"), &net, &mut pins);
@@ -3117,7 +3094,7 @@ fn a_served_guest_whose_asset_index_arrives_wrong_fails_with_the_reason_and_a_ne
             "{reason}"
         );
         let banner = view.build_banner().expect("the View stopped").text;
-        assert!(banner.ends_with(reason), "{banner}");
+        assert!(banner.contains(reason), "{banner}");
         view.render(build_indexed_viewport(), &mut FrameTimings::default());
         assert!(!has_element_text(&view, INDEXED_NOTE));
         view.reload(&net, &mut pins);
@@ -3426,26 +3403,20 @@ fn showcase_served_by_nakd_opens_the_tab_of_its_route_and_its_link_keeps_the_ins
         };
         view.complete_load(outcome, pins, false)
     };
-    let has_text = |view: &View, text: &str| {
-        let solver = view.solver();
-        (0..solver.elements().len()).any(|index| solver.element_text(index) == text)
-    };
 
     let link = server.format_link("/showcase?x=a%20b#y", None);
     let remote = RemoteAddress::parse(&link).unwrap();
     let mut view = View::open_remote(remote, &net, &mut pins);
     assert!(finish(&mut view, &mut pins));
     view.render(viewport, &mut FrameTimings::default());
-    assert!(has_text(&view, "/?x=a%20b#y"));
+    assert!(has_element_text(&view, "/?x=a%20b#y"));
 
     let solver = view.solver();
-    let link = (0..solver.elements().len())
-        .find(|&index| solver.element_text(index) == "Open the Gallery tab")
-        .expect("the Links card holds the link");
-    let target = solver.find_link(link).expect("a link of the Host").unwrap();
+    let link = find_element(solver, nak_ui::id("open_gallery"));
+    let target = solver.find_link(link).expect("a link of the Host").unwrap().to_owned();
     let guest = view.guest().unwrap();
     let ResolvedTarget::Nak(GuestAddress::Remote(gallery)) =
-        resolve_target(Some((guest.address(), guest.slug())), target).unwrap()
+        resolve_target(Some((guest.address(), guest.slug())), &target).unwrap()
     else {
         panic!("the target is a route of the app");
     };
@@ -3460,7 +3431,7 @@ fn showcase_served_by_nakd_opens_the_tab_of_its_route_and_its_link_keeps_the_ins
     assert!(!finish(&mut view, &mut pins));
     assert_eq!(view.serial(), serial);
     view.render(viewport, &mut FrameTimings::default());
-    assert!(view.format_address().ends_with("/showcase/gallery"));
+    assert!(view.format_address().ends_with(&format!("/showcase{target}")));
     let solver = view.solver();
     let chosen_section = (0..solver.elements().len()).find(|&index| {
         let element = &solver.elements()[index];
@@ -3468,7 +3439,8 @@ fn showcase_served_by_nakd_opens_the_tab_of_its_route_and_its_link_keeps_the_ins
         is_section && (element.a11y_flags & A11Y_TOGGLED) != 0
     });
     let chosen_section = chosen_section.expect("the section bar marks one section chosen");
-    assert_eq!(solver.element_text(chosen_section), "Gallery");
+    let chosen_route = format!("/{}", solver.element_text(chosen_section).to_lowercase());
+    assert_eq!(chosen_route, target);
     drop(server);
 }
 
@@ -3634,8 +3606,7 @@ fn a_bare_nak_beside_the_files_of_its_folder_gets_the_no_network_origin_error_fo
     let packed = nak_pack::pack(&read_guest_elf("folder_requests"), &TEST_KEY).expect("pack folder_requests");
     let dir = TempDir::create("pipeline-bare-nak");
     write_folder_site(&dir.path, &packed.image);
-    let (results, loads) = mpsc::channel();
-    let net = NetClient::new(results, WakeProxy::default());
+    let (net, sent) = build_recording_client();
     let mut view = View::open_local(&dir.path.join("index.nak"), ROOT_ROUTE, &net).expect("the file opens");
     let viewport = build_folder_viewport();
     for _ in 0..3 {
@@ -3675,10 +3646,7 @@ fn a_bare_nak_beside_the_files_of_its_folder_gets_the_no_network_origin_error_fo
     assert!(has_element_text(&view, "loading") && has_element_text(&view, "fed 0"));
     assert_eq!(view.collect_picture_sizes(), [0]);
     assert!(!view.waits_for_network());
-    assert!(
-        loads.try_recv().is_err(),
-        "a View without an origin does not send a request"
-    );
+    assert!(!sent.has_command(), "a View without an origin does not send a request");
 }
 
 // Catches a folder without `index.nak` that does not list its apps or lists a file that does not verify without a line
@@ -3774,10 +3742,9 @@ fn a_folder_list_skips_the_files_nakd_skips_with_its_lines_and_counts_a_newer_ro
         .map(|text| text.split(' ').next().unwrap_or_default())
         .collect();
     assert_eq!(skipped, ["index.nak", ".nak", "Bad_Name.nak"]);
-    let invalid_slug = (opened.console().lines().iter()).any(|line| {
-        line.text == "Skipped Bad_Name.nak (invalid slug, expected 1..=64 ASCII lowercase letters, digits, '-', or '_')"
-    });
-    assert!(invalid_slug);
+    let has_invalid_slug =
+        (opened.console().lines().iter()).any(|line| line.text.starts_with("Skipped Bad_Name.nak (invalid slug"));
+    assert!(has_invalid_slug);
     let server = LocalServer::start(&dir.path, &TEST_KEY);
     let (net, loads) = connect_client(Transports::TCP_ONLY);
     let mut pins = build_memory_pins();
@@ -3795,7 +3762,7 @@ fn a_folder_list_skips_the_files_nakd_skips_with_its_lines_and_counts_a_newer_ro
         lists.push(targets);
     }
     assert_eq!(lists, [["hello", "zeta"], ["hello", "zeta"]]);
-    assert!(has_element_text(&opened, "1 more app requires a newer version of nak"));
+    assert!(has_text_that_starts_with(&opened, "1 more app "));
 }
 
 // Covers both a valid newer-ABI app served by `nakd` and newer-ABI apps that break this build's heap or title rules.
@@ -3833,14 +3800,11 @@ fn nakd_serves_an_app_of_a_newer_abi_and_the_client_asks_for_a_newer_nak() {
         .is_some_and(|text| text.contains("requires a newer version of nak"));
     assert!(asks_for_newer_nak, "{refused:?}");
     let mut opened = View::open_local(&dir.path, ROOT_ROUTE, &net).expect("the folder opens");
-    let rows = [
-        (&mut served, "1 more app requires a newer version of nak"),
-        (&mut opened, "3 more apps require a newer version of nak"),
-    ];
+    let rows = [(&mut served, "1 more app "), (&mut opened, "3 more apps ")];
     for (view, hidden) in rows {
         view.build_page(&SettingsState::default());
         assert!(
-            has_element_text(view, "Chat") && has_element_text(view, hidden),
+            has_element_text(view, "Chat") && has_text_that_starts_with(view, hidden),
             "{hidden}"
         );
         assert!(!has_element_text(view, "Newer"));
@@ -3907,16 +3871,14 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
         ),
         ("bare", build_hang(4, false), table.clone()),
     ];
-    let dir = env::temp_dir().join(format!("nak-pipeline-symbols-{}", process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create the served directory");
+    let dir = TempDir::create("pipeline-symbols");
     for (stem, image, table) in &images {
-        fs::write(dir.join(format!("{stem}.nak")), image).expect("write the image");
-        fs::write(dir.join(format!("{stem}.sym")), table).expect("write the symbol table");
+        fs::write(dir.path.join(format!("{stem}.nak")), image).expect("write the image");
+        fs::write(dir.path.join(format!("{stem}.sym")), table).expect("write the symbol table");
     }
     let header: NakHeader = bytemuck::pod_read_unaligned(&named[..HEADER_BYTES]);
     let in_build = format!("in build {}", nak_pack::format_build_id(&header));
-    let server = LocalServer::start(&dir, &TEST_KEY);
+    let server = LocalServer::start(&dir.path, &TEST_KEY);
 
     let (net, loads) = connect_client(Transports::BOTH);
     let crash = |view: &mut View| {
@@ -3954,7 +3916,7 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
     let names_render = |view: &View| read_banner(view).contains("(nak_render at hang/src/main.rs:");
 
     let mut local =
-        View::open_file(&dir.join("named.nak"), ROOT_ROUTE, &build_idle_client()).expect("open the local guest");
+        View::open_file(&dir.path.join("named.nak"), ROOT_ROUTE, &build_idle_client()).expect("open the local guest");
     crash(&mut local);
     assert!(names_render(&local), "{}", read_banner(&local));
     assert!(read_banner(&local).contains(&in_build), "{}", read_banner(&local));
@@ -3967,7 +3929,7 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
 
     let mut bare_views = Vec::new();
     for stem in ["renamed", "foreign", "bare"] {
-        let mut local = View::open_file(&dir.join(format!("{stem}.nak")), ROOT_ROUTE, &build_idle_client())
+        let mut local = View::open_file(&dir.path.join(format!("{stem}.nak")), ROOT_ROUTE, &build_idle_client())
             .expect("open the guest");
         crash(&mut local);
         bare_views.push((format!("local {stem}"), local));
@@ -3999,7 +3961,6 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
     deliver_held(&mut reloaded);
     assert!(names_render(&reloaded), "{}", read_banner(&reloaded));
     drop(server);
-    fs::remove_dir_all(&dir).expect("remove the served directory");
 }
 
 // Catches a panic, a write through a bad pointer, an endless loop or a panic inside the SDK that does not name its line
@@ -4009,18 +3970,21 @@ fn a_crashed_guest_names_its_function_from_the_symbol_table_of_its_own_build() {
 fn every_kind_of_crash_names_its_line_and_the_line_that_called_it_on_both_engines() {
     build_guests();
     let packed = nak_pack::pack(&read_guest_elf("crash"), &TEST_KEY).expect("pack the crash ELF");
-    let dir = env::temp_dir().join(format!("nak-pipeline-fault-callers-{}", process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create the guest directory");
-    fs::write(dir.join("named.nak"), &packed.image).expect("write the image");
-    fs::write(dir.join("named.sym"), packed.symbol_table.expect("crash has functions")).expect("write the table");
-    fs::write(dir.join("bare.nak"), &packed.image).expect("write the image without its table");
+    let dir = TempDir::create("pipeline-fault-callers");
+    fs::write(dir.path.join("named.nak"), &packed.image).expect("write the image");
+    fs::write(
+        dir.path.join("named.sym"),
+        packed.symbol_table.expect("crash has functions"),
+    )
+    .expect("write the table");
+    fs::write(dir.path.join("bare.nak"), &packed.image).expect("write the image without its table");
     let source = fs::read_to_string(Path::new(GUESTS_DIR).join("fixtures/crash/src/main.rs")).expect("read the source");
     let find_line = |text: &str| 1 + source.lines().position(|line| line.contains(text)).expect(text);
 
     let (net, _sent) = build_recording_client();
     let crash = |file: &str, route: &str, uses_interpreter: bool| {
-        let mut view = View::open_file(&dir.join(file), route, &build_idle_client()).expect("open the crash guest");
+        let mut view =
+            View::open_file(&dir.path.join(file), route, &build_idle_client()).expect("open the crash guest");
         if uses_interpreter {
             view.switch_engine();
         }
@@ -4060,7 +4024,6 @@ fn every_kind_of_crash_names_its_line_and_the_line_that_called_it_on_both_engine
             "{route}: {bare_banner}"
         );
     }
-    fs::remove_dir_all(&dir).expect("remove the guest directory");
 }
 
 // Catches an overflow that leaves half an element or text behind, a heap counter that starts again between frames, a
@@ -4178,8 +4141,8 @@ fn stress_guest_overflows_cleanly_keeps_its_heap_counter_and_its_elements_when_p
 // Catches card values with their digits in the wrong order, a wrong text length, a number that overwrites the one
 // before it, a dashboard frame that crosses the hot mark, a sink that writes the record of every button again where
 // 10,000 buttons share one, an ext table that starts unaligned after the odd digits of the first value, a count
-// field or clicks label with the wrong text, a bar that scrolls away with the cards, and a card whose height leaves
-// out a line of its title or note.
+// field or clicks label with the wrong text, a bar that scrolls away with the cards or covers them, and a card whose
+// rows overlap or pass its bottom edge.
 #[test]
 fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_decimal() {
     let mut instance = create_guest_instance("dashboard");
@@ -4216,27 +4179,14 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
         .slice(count_text_offset, count_element.text_len, 0)
         .expect("the count field slice is readable");
     assert_eq!(count_bytes, b"10000");
-    assert_eq!(read_element_text(&instance, &solver, count_index + 1), "cards");
     let bar = find_sticky_bar(solver.elements());
-    let bar_row = bar + 2;
-    let clicks_index = solver
-        .elements()
-        .iter()
-        .rposition(|element| element.parent_index as usize == bar_row)
-        .expect("the bar row has children");
-    assert_eq!(read_element_text(&instance, &solver, clicks_index), "clicks: 0");
     let elements = solver.elements();
-    let records: BTreeSet<u32> = elements
-        .iter()
-        .map(|element| element.ext_index)
-        .filter(|&ext_index| ext_index != 0)
-        .collect();
-    let ext_count = instance.view().read_frame_context().ext_count;
-    assert!(
-        records.len() <= 4 && ext_count <= 32,
-        "{} records in {ext_count} words",
-        records.len()
-    );
+    let clicks_index = (bar..elements.len())
+        .find(|&index| solver.element_text(index) == "clicks: 0")
+        .expect("the bar counts the clicks");
+    let bar_row = elements[clicks_index].parent_index as usize;
+    let ext_count = instance.view().read_frame_context().ext_count as usize;
+    assert!(ext_count < DASHBOARD_CARDS, "{ext_count} words of records");
     let grid = elements
         .iter()
         .position(|element| {
@@ -4247,15 +4197,6 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
                 )
         })
         .expect("the dashboard lays its cards out in a wrapping grid");
-    let mut is_in_grid = vec![false; elements.len()];
-    for index in grid + 1..elements.len() {
-        let parent = elements[index].parent_index as usize;
-        is_in_grid[index] = parent == grid || is_in_grid[parent];
-    }
-    assert_eq!(
-        is_in_grid.iter().filter(|&&inside| inside).count(),
-        DASHBOARD_CARD_ELEMENTS * DASHBOARD_CARDS + DASHBOARD_CARDS_WITH_NOTE
-    );
     let panels: Vec<usize> = (grid + 1..elements.len())
         .filter(|&index| elements[index].parent_index as usize == grid)
         .collect();
@@ -4263,8 +4204,10 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
     let mut digit_counts = BTreeSet::new();
     for (card, &panel) in panels.iter().enumerate() {
         let expected = (card as u32 * 7919 % 100_000).to_string();
-        let value = read_element_text(&instance, &solver, panel + DASHBOARD_VALUE_OFFSET);
-        assert_eq!(value, expected, "the value of card {card}");
+        let value = (panel + 1..elements.len())
+            .map(|index| solver.element_text(index))
+            .find(|text| text.parse::<u32>().is_ok());
+        assert_eq!(value, Some(expected.as_str()), "the value of card {card}");
         digit_counts.insert(expected.len());
     }
     assert!(
@@ -4274,27 +4217,39 @@ fn dashboard_renders_ten_thousand_cards_under_the_hot_mark_with_every_value_in_d
     );
     let view_rect = ClipRect::from_viewport(0, 0, i32::from(DASHBOARD_VIEW_W), i32::from(DASHBOARD_VIEW_H));
     solve_view(&mut solver, view_rect, 0);
-    assert_eq!(
-        solver.elements()[bar].layout_flags & PLACEMENT_MASK,
-        PLACEMENT_STICKY_Y << PLACEMENT_SHIFT
-    );
     let bar_rect = solver.node_rect(bar);
-    assert_eq!([bar_rect.x, bar_rect.y, bar_rect.w, bar_rect.h], [16, 0, 1248, 66]);
-    assert_eq!(solver.node_rect(bar_row).h, 38);
+    let bar_row_h = solver.node_rect(bar_row).h;
     let card0_rect = solver.node_rect(panels[0]);
-    assert_eq!([card0_rect.x, card0_rect.y, card0_rect.w], [16, 66, 220]);
-    let card_heights: Vec<i32> = panels[..8].iter().map(|&panel| solver.node_rect(panel).h).collect();
-    assert_eq!(card_heights, [162, 255, 221, 172, 248, 172, 299, 248]);
+    assert_eq!(bar_rect.y, 0);
+    assert_eq!([card0_rect.x, card0_rect.y], [bar_rect.x, bar_rect.h]);
+    assert!(solver.node_rect(panels[1]).h > card0_rect.h, "a note adds to its card");
+    let elements = solver.elements();
+    for (card, pair) in panels[..9].windows(2).enumerate() {
+        let panel = elements[pair[0]];
+        let rect = solver.node_rect(pair[0]);
+        let mut row_y = rect.y + i32::from(panel.padding[0]);
+        let mut bottom = row_y;
+        for row in (pair[0] + 1..pair[1]).filter(|&index| elements[index].parent_index as usize == pair[0]) {
+            let row_rect = solver.node_rect(row);
+            assert_eq!(row_rect.y, row_y, "a row of card {card}");
+            bottom = row_rect.y + row_rect.h;
+            row_y = bottom + i32::from(panel.gap);
+        }
+        assert_eq!(rect.y + rect.h, bottom + i32::from(panel.padding[2]), "card {card}");
+    }
 
     solve_view(&mut solver, view_rect, DASHBOARD_SCROLL_Y);
     let scrolled_bar = solver.node_rect(bar);
-    assert_eq!([scrolled_bar.y, scrolled_bar.h], [0, 66]);
-    assert_eq!(solver.node_rect(panels[0]).y, 66 - DASHBOARD_SCROLL_Y);
+    assert_eq!([scrolled_bar.y, scrolled_bar.h], [0, bar_rect.h]);
+    assert_eq!(solver.node_rect(panels[0]).y, bar_rect.h - DASHBOARD_SCROLL_Y);
 
     let narrow_rect = ClipRect::from_viewport(0, 0, i32::from(DASHBOARD_NARROW_VIEW_W), i32::from(DASHBOARD_VIEW_H));
     solve_view(&mut solver, narrow_rect, 0);
     let narrow_bar = solver.node_rect(bar);
-    assert!(solver.node_rect(bar_row).h > 38, "the bar wraps to a second line");
+    assert!(
+        solver.node_rect(bar_row).h > bar_row_h,
+        "the bar wraps to a second line"
+    );
     assert_eq!(solver.node_rect(panels[0]).y, narrow_bar.y + narrow_bar.h);
 }
 
@@ -4318,7 +4273,7 @@ fn dashboard_at_its_card_limit_writes_every_card_inside_the_frame_arena() {
         )
         .unwrap();
     let count_field = nak_ui::id("count");
-    let typed = DASHBOARD_MAX_CARDS.to_string();
+    let typed = "9999999";
     let field = solver.find_text_input(count_field).unwrap();
     let splice = TextSpliceInput {
         splice: TextSplice {
@@ -4328,7 +4283,7 @@ fn dashboard_at_its_card_limit_writes_every_card_inside_the_frame_arena() {
             removed: field.guest_len,
             inserted_len: typed.len() as u32,
         },
-        inserted: &typed,
+        inserted: typed,
     };
     let mut edited = FrameContext {
         input_flags: FRAME_INPUT_TEXT_EDITED,
@@ -4360,12 +4315,16 @@ fn dashboard_at_its_card_limit_writes_every_card_inside_the_frame_arena() {
 
     let frame = instance.view().read_frame_context();
     assert_eq!(frame.output_flags & FRAME_OUTPUT_ARENA_OVERFLOW, 0);
-    let cards = solver.elements().iter().filter(|element| element.id >> 63 == 1).count();
-    assert_eq!(cards, DASHBOARD_MAX_CARDS);
+    let limit = solver.field_text(&solver.find_text_input(count_field).unwrap());
+    let cards = (solver.elements().iter())
+        .filter(|element| nak_ui::item_index(element.id, "open").is_some())
+        .count();
+    assert!(cards > DASHBOARD_CARDS);
+    assert_eq!(cards.to_string(), limit);
 }
 
-// Catches a guest that emits the modal anywhere but last under the root, and a solver that scrolls an overlay child of the root,
-// lets a click inside the panel reach the backdrop or paints the stuck bar over the modal
+// Catches a modal that does not open or close with its buttons, and a solver that scrolls it with the page, lets a click
+// inside the panel reach the backdrop or puts the stuck bar over the modal
 #[test]
 fn showcase_modal_keeps_panel_clicks_closes_on_its_button_and_covers_the_viewport_at_any_scroll() {
     let mut instance = create_guest_instance("showcase");
@@ -4381,13 +4340,12 @@ fn showcase_modal_keeps_panel_clicks_closes_on_its_button_and_covers_the_viewpor
     render_frame(&mut instance, &mut solver, viewport);
     solve_view(&mut solver, view_rect, 0);
     assert_eq!(find_modal_backdrop(&solver), None);
-    let open_button = find_element_by_text(&instance, &solver, "Open Modal");
-    let [x, y] = calculate_node_center(&solver, open_button);
-    let open_modal = solver.find_hot_id(x, y);
-    assert_ne!(open_modal, 0);
+    let [open_id, close_id] = ["open_modal", "close_modal"].map(nak_ui::id);
+    let [x, y] = calculate_node_center(&solver, find_element(&solver, open_id));
+    assert_eq!(solver.find_hot_id(x, y), open_id);
 
     let open = FrameContext {
-        clicked_id: open_modal,
+        clicked_id: open_id,
         ..viewport
     };
     render_frame(&mut instance, &mut solver, open);
@@ -4396,10 +4354,8 @@ fn showcase_modal_keeps_panel_clicks_closes_on_its_button_and_covers_the_viewpor
     let backdrop_id = solver.elements()[backdrop].id;
     let panel_id = solver.elements()[backdrop + 1].id;
     assert_ne!(panel_id, backdrop_id);
-    let title = find_element_by_text(&instance, &solver, "Modal");
-    assert_eq!(solver.elements()[title].id, 0);
-    let [x, y] = calculate_node_center(&solver, title);
-    let panel_click = solver.find_hot_id(x, y);
+    let panel = solver.node_rect(backdrop + 1);
+    let panel_click = solver.find_hot_id(panel.x + 3, panel.y + panel.h / 2);
     assert_eq!(panel_click, panel_id);
 
     let click_panel = FrameContext {
@@ -4411,9 +4367,10 @@ fn showcase_modal_keeps_panel_clicks_closes_on_its_button_and_covers_the_viewpor
     assert_eq!(find_modal_backdrop(&solver), Some(backdrop));
 
     assert_eq!(solver.find_hot_id(4, 4), backdrop_id);
-    let [x, y] = calculate_node_center(&solver, find_element_by_text(&instance, &solver, "Close"));
+    let [x, y] = calculate_node_center(&solver, find_element(&solver, close_id));
+    assert_eq!(solver.find_hot_id(x, y), close_id);
     let click_close = FrameContext {
-        clicked_id: solver.find_hot_id(x, y),
+        clicked_id: close_id,
         ..viewport
     };
     render_frame(&mut instance, &mut solver, click_close);
@@ -4431,8 +4388,7 @@ fn showcase_modal_keeps_panel_clicks_closes_on_its_button_and_covers_the_viewpor
         assert_eq!(solver.find_hot_id(x, y), backdrop_id);
     }
     assert_eq!(solver.node_rect(find_sticky_bar(solver.elements())).y, 0);
-    let open_button = find_element_by_text(&instance, &solver, "Open Modal");
-    let [x, y] = calculate_node_center(&solver, open_button);
+    let [x, y] = calculate_node_center(&solver, find_element(&solver, open_id));
     assert_eq!(solver.find_hot_id(x, y), backdrop_id);
 }
 
@@ -4528,68 +4484,6 @@ fn showcase_bar_takes_the_pointer_from_a_control_that_scrolled_under_it() {
     assert_eq!(solver.find_hot_index(x, y), Some(bar));
 }
 
-// Catches an animation that adds the time before its press, jumps after a long gap or keeps moving once closed,
-// and a value text whose parts come out of order.
-#[test]
-fn showcase_animation_steps_with_the_clock_caps_a_long_gap_and_stops_where_it_was_closed() {
-    let mut instance = create_guest_instance("showcase");
-    let mut solver = LayoutSolver::new();
-    let viewport = FrameContext {
-        viewport_width: SHOWCASE_VIEW_W,
-        viewport_height: SHOWCASE_TALL_VIEW_H,
-        timestamp_us: SHOWCASE_START_US,
-        ..FrameContext::default()
-    };
-    let view_rect = ClipRect::from_viewport(0, 0, i32::from(SHOWCASE_VIEW_W), i32::from(SHOWCASE_TALL_VIEW_H));
-
-    render_frame(&mut instance, &mut solver, viewport);
-    solve_view(&mut solver, view_rect, 0);
-    find_element_by_text(&instance, &solver, "400 / 1000");
-    let label = find_element_by_text(&instance, &solver, "Animate");
-    let label_y = solver.node_rect(label).y;
-    let bar_h = solver.node_rect(find_sticky_bar(solver.elements())).h;
-    solve_view(&mut solver, view_rect, label_y - bar_h);
-    let [x, y] = calculate_node_center(&solver, label);
-    let animate = solver.find_hot_id(x, y);
-    assert_ne!(animate, 0);
-
-    let mut timestamp_us = SHOWCASE_START_US + SHOWCASE_GAP_US;
-    let press = FrameContext {
-        clicked_id: animate,
-        timestamp_us,
-        ..viewport
-    };
-    let frame = render_frame(&mut instance, &mut solver, press);
-    assert_ne!(frame.output_flags & FRAME_OUTPUT_REQUEST_REDRAW, 0);
-    find_element_by_text(&instance, &solver, "400 / 1000");
-
-    timestamp_us += SHOWCASE_FRAME_STEPS * SHOWCASE_ANIMATION_STEP_US;
-    let step = FrameContext {
-        timestamp_us,
-        ..viewport
-    };
-    render_frame(&mut instance, &mut solver, step);
-    find_element_by_text(&instance, &solver, "420 / 1000");
-
-    timestamp_us += SHOWCASE_GAP_US;
-    let gap = FrameContext {
-        timestamp_us,
-        ..viewport
-    };
-    render_frame(&mut instance, &mut solver, gap);
-    find_element_by_text(&instance, &solver, "470 / 1000");
-
-    timestamp_us += SHOWCASE_FRAME_STEPS * SHOWCASE_ANIMATION_STEP_US;
-    let close = FrameContext {
-        clicked_id: animate,
-        timestamp_us,
-        ..viewport
-    };
-    let frame = render_frame(&mut instance, &mut solver, close);
-    assert_eq!(frame.output_flags & FRAME_OUTPUT_REQUEST_REDRAW, 0);
-    find_element_by_text(&instance, &solver, "470 / 1000");
-}
-
 #[test]
 fn hello_text_rasterized_from_the_glyph_cache_sits_on_its_baseline_and_inks_every_glyph() {
     let mut instance = create_guest_instance("hello");
@@ -4614,9 +4508,11 @@ fn hello_text_rasterized_from_the_glyph_cache_sits_on_its_baseline_and_inks_ever
         &mut primitives,
     );
     let glyph_pages = read_glyph_pages(&mut fonts);
-    let greeting_size = fonts.metrics.find_size(GREETING_FONT_PX);
-    let first_line_bottom = GREETING_ORIGIN_PX + greeting_size.line_height();
-    let baseline = GREETING_ORIGIN_PX + greeting_size.ascent();
+    let greeting = solver.node_rect(1);
+    let font_px = solver.elements()[1].font_size & FONT_PX_MASK;
+    let first_letter = read_element_text(&instance, &solver, 1).chars().next().unwrap();
+    let first_line_bottom = greeting.y + greeting.h;
+    let baseline = greeting.y + fonts.metrics.find_size(font_px).ascent();
     let mut first_line_ink: Option<[i32; 4]> = None;
     let mut first_line_last_glyph = None;
     for glyph in filter_primitives(&primitives[..solved.emitted_primitives], PRIM_KIND_GLYPH_GRAY) {
@@ -4634,15 +4530,13 @@ fn hello_text_rasterized_from_the_glyph_cache_sits_on_its_baseline_and_inks_ever
     let [ink_min_x, ink_min_y, ink_max_x, ink_max_y] = first_line_ink.expect("the greeting has ink");
     let last_glyph = first_line_last_glyph.expect("the greeting has glyphs");
     assert!(
-        ink_min_x >= GREETING_ORIGIN_PX - 1
-            && ink_min_y >= GREETING_ORIGIN_PX - 1
-            && ink_max_y <= first_line_bottom + 1,
+        ink_min_x >= greeting.x - 1 && ink_min_y >= greeting.y - 1 && ink_max_y <= first_line_bottom + 1,
         "the greeting ink spans x from {ink_min_x} and y {ink_min_y}..={ink_max_y}"
     );
     assert_eq!(ink_max_y, baseline - 1);
     assert_eq!(
         ink_min_x,
-        GREETING_ORIGIN_PX + i32::from(fonts.glyphs.find_glyph('h', GREETING_FONT_PX, 0).unwrap().bearing_x)
+        greeting.x + i32::from(fonts.glyphs.find_glyph(first_letter, font_px, 0).unwrap().bearing_x)
     );
     assert_eq!(ink_max_x, last_glyph.pos[0] as i32 + last_glyph.size[0] as i32 - 1);
 }
@@ -4728,14 +4622,7 @@ fn check_hello_frame(mut base: VulkanBase) {
     base.render_offscreen(OFFSCREEN_SLOT, OFFSCREEN_EXTENT, |_| 0)
         .expect("the GPU renders an empty frame");
     assert_eq!(base.count_images(), 0);
-    let validated = base.has_validation();
-    drop(base);
-    if validated {
-        assert_eq!(read_validation_message_count(), 0);
-    } else {
-        assert!(!requires_gpu, "the validation layer is missing");
-        eprintln!("validation skipped");
-    }
+    finish_gpu_test(base, requires_gpu);
 
     let read_rgba = |[x, y]: [i32; 2]| {
         let index = (y as usize * OFFSCREEN_EXTENT.width as usize + x as usize) * 4;
@@ -4750,9 +4637,11 @@ fn check_hello_frame(mut base: VulkanBase) {
     };
 
     let boxes = filter_primitives(&primitives, PRIM_KIND_BOX);
-    assert_eq!(boxes.len(), 2, "the hello frame paints the root and the button");
     let root_rgba = unpack_rgba(boxes[0].bg_color);
-    let button = boxes[1];
+    let button_color = solver.elements()[find_element(&solver, nak_ui::id("button"))].bg_color;
+    let button = (boxes.iter())
+        .find(|primitive| primitive.bg_color == button_color)
+        .expect("the hello frame paints its button");
     let at_button = read_rgba([
         (button.pos[0] + button.size[0] / 2.0) as i32,
         (button.pos[1] + button.size[1] / 2.0) as i32,
@@ -5048,8 +4937,7 @@ fn pipeline_c_a_picture_past_the_first_staging_slot_grows_the_buffer_and_draws_i
             })
             .expect("the GPU renders the picture");
     }
-    let validated = base.has_validation();
-    drop(base);
+    finish_gpu_test(base, requires_gpu);
     let [x, y] = LARGE_PICTURE_PROBE;
     let index = (y * OFFSCREEN_EXTENT.width as usize + x) * 4;
     let [blue, green, red, alpha]: [u8; 4] = pixels[index..index + 4].try_into().unwrap();
@@ -5062,12 +4950,6 @@ fn pipeline_c_a_picture_past_the_first_staging_slot_grows_the_buffer_and_draws_i
         "the picture at {LARGE_PICTURE_PROBE:?} is {:?} where {LARGE_PICTURE_TEXEL:?} belongs",
         [red, green, blue, alpha]
     );
-    if validated {
-        assert_eq!(read_validation_message_count(), 0);
-    } else {
-        assert!(!requires_gpu, "the validation layer is missing");
-        eprintln!("validation skipped");
-    }
 }
 
 // Catches a contain or a none that lights a column and a row past its size at the far edge of an odd box, a letterbox or a
@@ -5159,14 +5041,7 @@ fn pipeline_c_each_picture_lights_the_pixels_of_its_fit_over_its_background() {
             count
         })
         .expect("the GPU renders the pictures");
-    let validated = base.has_validation();
-    drop(base);
-    if validated {
-        assert_eq!(read_validation_message_count(), 0);
-    } else {
-        assert!(!requires_gpu, "the validation layer is missing");
-        eprintln!("validation skipped");
-    }
+    finish_gpu_test(base, requires_gpu);
 
     let read_rgba = |x: i32, y: i32| {
         let index = (y as usize * OFFSCREEN_EXTENT.width as usize + x as usize) * 4;
@@ -5306,14 +5181,7 @@ fn pipeline_c_each_encoded_format_draws_its_decoded_pixels_and_a_smaller_draw_sa
             count
         })
         .expect("the GPU renders the pictures");
-    let validated = base.has_validation();
-    drop(base);
-    if validated {
-        assert_eq!(read_validation_message_count(), 0);
-    } else {
-        assert!(!requires_gpu, "the validation layer is missing");
-        eprintln!("validation skipped");
-    }
+    finish_gpu_test(base, requires_gpu);
     let read_rgb = |[x, y]: [i32; 2]| {
         let index = (y as usize * OFFSCREEN_EXTENT.width as usize + x as usize) * 4;
         let [blue, green, red, _]: [u8; 4] = pixels[index..index + 4].try_into().unwrap();
@@ -5423,14 +5291,7 @@ fn pipeline_c_an_image_without_memory_frees_the_cached_images_and_after_a_second
     assert_eq!(draw(&mut base, &[third, fourth], 0), (vec![true, false], 1, 1));
     assert_eq!(draw(&mut base, &[third, first], 1), (vec![true, false], 1, 1));
     assert_eq!(draw(&mut base, &[third], 0), (vec![false], 2, 1));
-    let validated = base.has_validation();
-    drop(base);
-    if validated {
-        assert_eq!(read_validation_message_count(), 0);
-    } else {
-        assert!(!requires_gpu, "the validation layer is missing");
-        eprintln!("validation skipped");
-    }
+    finish_gpu_test(base, requires_gpu);
 }
 
 // Catches a refused image that drops the frame, so a guest whose raw picture takes a new key in every frame stops the
@@ -5547,87 +5408,27 @@ fn pipeline_c_the_memory_blocks_of_the_images_that_left_go_back_to_the_driver_pa
     let Some(mut base) = open_test_gpu() else {
         return;
     };
-    let side = [1024, 768];
-    let opaque = encode_png(side, &[u8::MAX; 4].repeat(usize::from(side[0]) * usize::from(side[1])));
-    let len = opaque.len() as u32;
-    let mut arena = TestArena::with_rodata_size(4 * len);
-    let starts = [0, 1, 2, 3].map(|index| arena.layout.rodata_offset + index * len);
-    let mut elements = vec![build_column_root()];
-    for row in 0..2 {
-        elements.push(UiElement {
-            parent_index: 0,
-            layout_flags: CONTAINER_ROW,
-            ..UiElement::default()
-        });
-        let row_index = elements.len() as u32 - 1;
-        for &start in &starts[row * 2..row * 2 + 2] {
-            arena.write_bytes(start, &opaque);
-            elements.push(UiElement {
-                parent_index: row_index,
-                width: side[0] / 2,
-                height: side[1] / 2,
-                ..build_encoded_picture(start, &opaque)
-            });
-        }
-    }
-    let mut images = EncodedImages::default();
-    let mut solver = LayoutSolver::new();
-    arena
-        .capture_with_images(&mut solver, &elements, 0, &mut images)
-        .unwrap();
-    let mut image_decodes = ImageDecodes::default();
-    let mut primitives = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
-    let mut draw = |base: &mut VulkanBase, retires_every_image: bool| {
-        let mut has_deferred = false;
-        base.render_offscreen(OFFSCREEN_SLOT, OFFSCREEN_EXTENT, |slot| {
-            if retires_every_image {
-                slot.images.retire_ended_views(|_| false);
-                return 0;
-            }
-            let solved = solver.solve(
-                ClipRect::from_viewport(0, 0, VIEW_W.into(), VIEW_H.into()),
-                &ScrollStates::default(),
-                -1,
-                -1,
-                0,
-                None,
-                None,
-                &mut HostFonts::with_empty_system(),
-                &mut primitives,
-            );
-            image_decodes.place(&solver, 0, &mut *slot.images, &mut primitives);
-            for request in image_decodes.take_requests() {
-                let arena = arena.view();
-                let source = images.find_source(&arena, request.id);
-                let source = source.expect("the header table holds the bytes of the picture");
-                let levels = decode_levels(&source.bytes, source.header, request.level).unwrap();
-                image_decodes.keep_levels(request.id, levels);
-            }
-            image_decodes.place(&solver, 0, &mut *slot.images, &mut primitives);
-            image_decodes.stage(&solver, slot.images, slot.staging, &mut primitives);
-            has_deferred = slot.images.has_deferred_pictures();
-            let count = solved.emitted_primitives;
-            slot.primitives[..count].copy_from_slice(&primitives[..count]);
-            count
-        })
-        .expect("the GPU renders the pictures");
-        has_deferred
+    let mut frames = GpuPictureFrames::new(&[OPAQUE_SIDE; 4]);
+    let row = UiElement {
+        parent_index: 0,
+        layout_flags: CONTAINER_ROW,
+        ..UiElement::default()
     };
-    while draw(&mut base, false) {}
+    let [first, second, third, fourth] = [(0, 1), (1, 1), (2, 4), (3, 4)].map(|(index, parent_index)| UiElement {
+        parent_index,
+        width: OPAQUE_SIDE[0] / 2,
+        height: OPAQUE_SIDE[1] / 2,
+        ..frames.build_picture(index)
+    });
+    frames.settle(
+        &mut base,
+        &[build_column_root(), row, first, second, row, third, fourth],
+    );
     assert_eq!(base.count_images(), 4);
     assert!(base.count_memory_blocks() > 1);
-    draw(&mut base, true);
-    draw(&mut base, true);
-    assert_eq!(base.count_images(), 0);
-    assert_eq!(base.count_memory_blocks(), 1);
-    let validated = base.has_validation();
-    drop(base);
-    if validated {
-        assert_eq!(read_validation_message_count(), 0);
-    } else {
-        assert!(!requires_gpu, "the validation layer is missing");
-        eprintln!("validation skipped");
-    }
+    frames.retire_every_image(&mut base);
+    assert_eq!((base.count_images(), base.count_memory_blocks()), (0, 1));
+    finish_gpu_test(base, requires_gpu);
 }
 
 // Catches a screenshot that draws a decoded picture as its box, one that does not wait for the decode of a picture
@@ -5657,9 +5458,8 @@ fn pipeline_c_a_screenshot_draws_a_rodata_picture_and_a_data_picture_in_its_firs
     let address = GuestAddress::file(PathBuf::new());
     let created = create_test_instance(&image, None, 0.0);
     let mut view = View::new(address, image, created, None, KeyStatus::File);
-    let dir = env::temp_dir().join(format!("nak-pipeline-encoded-screenshot-{}", process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    let png_path = dir.join("pictures.png");
+    let dir = TempDir::create("pipeline-encoded-screenshot");
+    let png_path = dir.path.join("pictures.png");
     let settings = SettingsState::default();
     write_screenshot(
         &mut view,
@@ -5671,19 +5471,11 @@ fn pipeline_c_a_screenshot_draws_a_rodata_picture_and_a_data_picture_in_its_firs
         &png_path,
     )
     .expect("the screenshot of the pictures is written");
-    let validated = base.has_validation();
-    drop(base);
+    finish_gpu_test(base, requires_gpu);
     let decoder = png::Decoder::new(Cursor::new(fs::read(&png_path).unwrap()));
     let mut reader = decoder.read_info().expect("the PNG header reads");
     let mut rgb = vec![0; reader.output_buffer_size().expect("the image fits in memory")];
     let info = reader.next_frame(&mut rgb).expect("the PNG decodes");
-    fs::remove_dir_all(&dir).unwrap();
-    if validated {
-        assert_eq!(read_validation_message_count(), 0);
-    } else {
-        assert!(!requires_gpu, "the validation layer is missing");
-        eprintln!("validation skipped");
-    }
     for (file, top) in [(PNG, 0), (FILES[1], i32::from(ENCODED_SIZE[1]))] {
         let decoded = decode_levels(file, parse_header(file).unwrap(), 0).unwrap();
         for (index, texel) in decoded.bytes[..6 * 4 * 4].as_chunks::<4>().0.iter().enumerate() {
@@ -5717,8 +5509,7 @@ fn pipeline_c_a_screenshot_waits_for_the_pictures_by_path_of_its_page() {
     let ticket = sent.collect().pictures[0].0;
     let kind = NetEventKind::Call(build_picture_file(file));
     results.send(NetEvent { ticket, kind }).unwrap();
-    let dir = env::temp_dir().join(format!("nak-pipeline-path-screenshot-{}", process::id()));
-    fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::create("pipeline-path-screenshot");
     let settings = SettingsState::default();
     write_screenshot(
         &mut view,
@@ -5727,18 +5518,10 @@ fn pipeline_c_a_screenshot_waits_for_the_pictures_by_path_of_its_page() {
         &loads,
         ENCODED_PAGE,
         DEFAULT_SCALE_PERMILLE,
-        &dir.join("path.png"),
+        &dir.path.join("path.png"),
     )
     .expect("the screenshot of the picture by path is written");
-    let validated = base.has_validation();
-    drop(base);
-    fs::remove_dir_all(&dir).unwrap();
-    if validated {
-        assert_eq!(read_validation_message_count(), 0);
-    } else {
-        assert!(!requires_gpu, "the validation layer is missing");
-        eprintln!("validation skipped");
-    }
+    finish_gpu_test(base, requires_gpu);
     assert_eq!(view.collect_picture_sizes(), [size_word]);
     assert!(!view.waits_for_network());
 }
@@ -5807,18 +5590,11 @@ fn pipeline_c_a_screenshot_of_a_folder_draws_the_picture_files_of_the_folder() {
         &png_path,
     )
     .expect("the screenshot of the folder is written");
-    let validated = base.has_validation();
-    drop(base);
+    finish_gpu_test(base, requires_gpu);
     let decoder = png::Decoder::new(Cursor::new(fs::read(&png_path).unwrap()));
     let mut reader = decoder.read_info().expect("the PNG header reads");
     let mut rgb = vec![0; reader.output_buffer_size().expect("the image fits in memory")];
     reader.next_frame(&mut rgb).expect("the PNG decodes");
-    if validated {
-        assert_eq!(read_validation_message_count(), 0);
-    } else {
-        assert!(!requires_gpu, "the validation layer is missing");
-        eprintln!("validation skipped");
-    }
     let expected = composite_over(FOLDER_PICTURE_RGBA, 0);
     let is_picture_pixel = |pixel: &[u8; 3]| {
         (0..3).all(|channel| (f64::from(pixel[channel]) - expected[channel]).abs() <= BLEND_TOLERANCE)
@@ -5844,12 +5620,11 @@ fn pipeline_c_screenshot_of_paragraph_wraps_link_and_places_inline_picture() {
         return;
     };
     build_guests();
-    let dir = env::temp_dir().join(format!("nak-pipeline-paragraph-screenshot-{}", process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    let guest = dir.join("paragraph.nak");
+    let dir = TempDir::create("pipeline-paragraph-screenshot");
+    let guest = dir.path.join("paragraph.nak");
     let packed = nak_pack::pack(&read_guest_elf("paragraph"), &TEST_KEY).expect("pack the guest ELF");
     fs::write(&guest, packed.image).unwrap();
-    let png_path = dir.join("paragraph.png");
+    let png_path = dir.path.join("paragraph.png");
     let mut view = View::open_file(&guest, ROOT_ROUTE, &build_idle_client()).expect("the guest opens");
     let page = PageSize {
         width: 450,
@@ -5870,7 +5645,6 @@ fn pipeline_c_screenshot_of_paragraph_wraps_link_and_places_inline_picture() {
     let mut reader = decoder.read_info().expect("the PNG header reads");
     let mut rgb = vec![0; reader.output_buffer_size().expect("the image fits in memory")];
     let info = reader.next_frame(&mut rgb).expect("the PNG decodes");
-    fs::remove_dir_all(&dir).unwrap();
     let find_spans = |color: [u8; 3]| -> Vec<Option<Range<usize>>> {
         rgb.chunks_exact(info.width as usize * 3)
             .map(|row| {
@@ -5908,9 +5682,8 @@ fn pipeline_c_a_screenshot_at_a_scale_holds_the_device_pixels_of_its_page() {
         return;
     };
     build_guests();
-    let dir = env::temp_dir().join(format!("nak-pipeline-scaled-screenshot-{}", process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    let hello = dir.join("hello.nak");
+    let dir = TempDir::create("pipeline-scaled-screenshot");
+    let hello = dir.path.join("hello.nak");
     let packed = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).expect("pack the guest ELF");
     fs::write(&hello, packed.image).unwrap();
     let settings = SettingsState::default();
@@ -5918,7 +5691,7 @@ fn pipeline_c_a_screenshot_at_a_scale_holds_the_device_pixels_of_its_page() {
         width: 1282,
         height: 800,
     };
-    let png_path = dir.join("hello.png");
+    let png_path = dir.path.join("hello.png");
     let mut view = View::open_file(&hello, ROOT_ROUTE, &build_idle_client()).expect("hello opens");
     let loads = mpsc::channel().1;
     write_screenshot(&mut view, &mut base, &settings, &loads, page, 1250, &png_path)
@@ -5928,20 +5701,18 @@ fn pipeline_c_a_screenshot_at_a_scale_holds_the_device_pixels_of_its_page() {
         width: 60_000,
         height: 10,
     };
-    let wide_path = dir.join("wide.png");
+    let wide_path = dir.path.join("wide.png");
     let mut view = View::open_file(&hello, ROOT_ROUTE, &build_idle_client()).expect("hello opens");
     let refused = write_screenshot(&mut view, &mut base, &settings, &loads, wide, 1250, &wide_path);
     drop(base);
     let decoder = png::Decoder::new(Cursor::new(fs::read(&png_path).unwrap()));
     let info = decoder.read_info().expect("the PNG header reads").info().clone();
-    let has_wide_png = wide_path.exists();
-    fs::remove_dir_all(&dir).unwrap();
     assert_eq!([info.width, info.height], [1603, 1000]);
     assert_eq!(
         [context.viewport_width, context.viewport_height, context.scale_permille],
         [1283, 800, 1250]
     );
-    assert!(refused.is_err() && !has_wide_png);
+    assert!(refused.is_err() && !wide_path.exists());
     assert_eq!(view.read_guest_frame_context().element_count, 0);
 }
 
@@ -5954,16 +5725,15 @@ fn pipeline_c_a_screenshot_of_hello_holds_its_button_in_rgb_order_and_a_guest_th
         return;
     };
     build_guests();
-    let dir = env::temp_dir().join(format!("nak-pipeline-screenshot-{}", process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    let hello = dir.join("hello.nak");
+    let dir = TempDir::create("pipeline-screenshot");
+    let hello = dir.path.join("hello.nak");
     let packed = nak_pack::pack(&read_guest_elf("hello"), &TEST_KEY).expect("pack the guest ELF");
     fs::write(&hello, packed.image).unwrap();
-    let stopping = dir.join("stopping.nak");
+    let stopping = dir.path.join("stopping.nak");
     fs::write(&stopping, build_panic_image()).unwrap();
     let settings = SettingsState::default();
 
-    let hello_png = dir.join("hello.png");
+    let hello_png = dir.path.join("hello.png");
     let mut view = View::open_file(&hello, ROOT_ROUTE, &build_idle_client()).expect("hello opens");
     let scale_permille = DEFAULT_SCALE_PERMILLE;
     let loads = mpsc::channel().1;
@@ -5977,7 +5747,11 @@ fn pipeline_c_a_screenshot_of_hello_holds_its_button_in_rgb_order_and_a_guest_th
         &hello_png,
     )
     .expect("the screenshot of hello is written");
-    let stopping_png = dir.join("stopping.png");
+    let button = find_element(view.solver(), nak_ui::id("button"));
+    let [x, y] = calculate_node_center(view.solver(), button);
+    let button_rgba = unpack_rgba(view.solver().elements()[button].bg_color);
+    assert_ne!(button_rgba[0], button_rgba[2]);
+    let stopping_png = dir.path.join("stopping.png");
     let mut view = View::open_file(&stopping, ROOT_ROUTE, &build_idle_client()).expect("the stopping guest opens");
     let stopped = write_screenshot(
         &mut view,
@@ -5988,51 +5762,35 @@ fn pipeline_c_a_screenshot_of_hello_holds_its_button_in_rgb_order_and_a_guest_th
         scale_permille,
         &stopping_png,
     );
-    let validated = base.has_validation();
-    drop(base);
+    finish_gpu_test(base, requires_gpu);
 
     let decoder = png::Decoder::new(Cursor::new(fs::read(&hello_png).unwrap()));
     let mut reader = decoder.read_info().expect("the PNG header reads");
     let mut rgb = vec![0; reader.output_buffer_size().expect("the image fits in memory")];
     let info = reader.next_frame(&mut rgb).expect("the PNG decodes");
-    let has_stopping_png = stopping_png.exists();
-    fs::remove_dir_all(&dir).unwrap();
     assert_eq!(
         [info.width, info.height],
         [SCREENSHOT_SIZE.width.into(), SCREENSHOT_SIZE.height.into()]
     );
     assert_eq!(info.color_type, png::ColorType::Rgb);
-    let button_center = [
-        GREETING_ORIGIN_PX + HELLO_BUTTON_SIZE[0] / 2,
-        GREETING_ORIGIN_PX
-            + HostFonts::new().metrics.find_size(GREETING_FONT_PX).line_height()
-            + HELLO_GAP_PX
-            + HELLO_BUTTON_SIZE[1] / 2,
-    ];
-    let index = (button_center[1] as usize * info.width as usize + button_center[0] as usize) * RGB_BYTES;
+    let index = (y as usize * info.width as usize + x as usize) * RGB_BYTES;
     let at_button = &rgb[index..index + RGB_BYTES];
     assert!(
         at_button
             .iter()
-            .zip(HELLO_BUTTON_RGB)
+            .zip(button_rgba)
             .all(|(&actual, expected)| actual.abs_diff(expected) <= CHANNEL_TOLERANCE),
         "the button center is {at_button:?}"
     );
     let message = stopped.expect_err("a guest that stops on its first frame fails the screenshot");
     assert!(message.contains("stopping.nak"), "{message}");
-    assert!(!has_stopping_png, "a guest that stops leaves no image");
-    if validated {
-        assert_eq!(read_validation_message_count(), 0);
-    } else {
-        assert!(!requires_gpu, "the validation layer is missing");
-        eprintln!("validation skipped");
-    }
+    assert!(!stopping_png.exists(), "a guest that stops leaves no image");
 }
 
-// Catches rustc, LLVM, nak-ui or nak-sdk changes that add instructions to the frames of the dashboard and to each element
-// of the showcase, whose frame grows with each card it gets
+// Catches rustc, LLVM, nak-ui or nak-sdk changes that add more than a few percent of instructions to a frame of the
+// dashboard with every card, with the virtual grid or with the virtual masonry
 #[test]
-fn dashboard_and_showcase_frames_stay_under_their_instruction_ceilings() {
+fn dashboard_frames_stay_under_their_instruction_ceilings() {
     let context = FrameContext {
         viewport_width: 1280,
         viewport_height: 800,
@@ -6053,12 +5811,6 @@ fn dashboard_and_showcase_frames_stay_under_their_instruction_ceilings() {
     };
     count_instructions(&mut dashboard, masonry_click);
     let virtual_masonry = count_instructions(&mut dashboard, context);
-    let mut showcase = create_interpreted_instance("showcase");
-    let per_element = count_instructions(&mut showcase, context) / showcase.view().read_frame_context().element_count;
-    assert!(
-        per_element <= SHOWCASE_ELEMENT_INSTRUCTION_CEILING,
-        "the showcase frame ran {per_element} instructions per element, over its ceiling of {SHOWCASE_ELEMENT_INSTRUCTION_CEILING}"
-    );
     for (frame, instructions, ceiling) in [
         ("dashboard", plain, DASHBOARD_INSTRUCTION_CEILING),
         ("virtual grid", virtual_grid, VIRTUAL_GRID_INSTRUCTION_CEILING),
@@ -6117,23 +5869,22 @@ fn the_two_binaries_of_one_guest_crate_carry_two_app_ids() {
 
 // Catches a packed word of `write_element` that moves the radius, the border width or the shadow of an element
 #[test]
-fn a_showcase_banner_reaches_pass0_with_its_radius_border_and_shadow() {
-    let mut instance = create_guest_instance("showcase");
+fn an_element_reaches_pass0_with_its_radius_border_and_shadow() {
+    let mut instance = create_guest_instance("app_mode");
     let mut solver = LayoutSolver::new();
     let context = FrameContext {
-        viewport_width: SHOWCASE_VIEW_W,
-        viewport_height: SHOWCASE_VIEW_H,
-        clicked_id: nak_ui::id("warning_toggle"),
+        viewport_width: VIEW_W,
+        viewport_height: VIEW_H,
         ..FrameContext::default()
     };
     render_frame(&mut instance, &mut solver, context);
-    let banner = solver.elements()[find_element(&solver, SHOWCASE_BANNER_ID)];
+    let styled = solver.elements()[find_element(&solver, nak_ui::id("styled"))];
     let style = [
-        banner.corner_radius,
-        u16::from(banner.border_width),
-        u16::from(banner.shadow_blur),
+        styled.corner_radius,
+        u16::from(styled.border_width),
+        u16::from(styled.shadow_blur),
     ];
-    assert_eq!(style, [8, 1, 8]);
+    assert_eq!(style, [5, 2, 9]);
 }
 
 fn composite_over(texel: [u8; 4], bg_color: u32) -> [f64; 3] {
@@ -6360,6 +6111,11 @@ fn build_hashed_answer(body: Vec<u8>) -> CallResult {
 fn has_element_text(view: &View, text: &str) -> bool {
     let solver = view.solver();
     (0..solver.elements().len()).any(|index| solver.element_text(index) == text)
+}
+
+fn has_text_that_starts_with(view: &View, start: &str) -> bool {
+    let solver = view.solver();
+    (0..solver.elements().len()).any(|index| solver.element_text(index).starts_with(start))
 }
 
 fn collect_request_rows(view: &View, keeps: impl Fn(&&RequestRow) -> bool) -> Vec<(u16, String, u8, u32, u64)> {

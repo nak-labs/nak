@@ -10,6 +10,8 @@ use crate::sandbox::MAX_FRAME_INSTRUCTIONS;
 use super::documents::{document, open_document, wait_for_text, wait_until};
 use super::*;
 
+#[path = "../../../../guests/viewer/src/messages.rs"]
+pub(super) mod messages;
 #[path = "../../../../guests/viewer/src/weights.rs"]
 mod weights;
 
@@ -88,7 +90,6 @@ const PAGE_UNITS: [(&str, &str); 60] = [
     ("letters of a block",  LETTERS),
     ("old anchors",         "<a name=\"a\"></a>\n# a\n"),
 ];
-const TOO_LARGE: &str = "This page is too large to format, so it is shown as plain text.";
 
 // Catches block kinds whose text is lost, duplicated, or merged with neighbors, and front matter leaking into output.
 #[test]
@@ -363,7 +364,7 @@ fn a_click_opens_the_page_of_a_link_and_a_part_or_a_folder_opens_where_it_points
     wait_for_text(&mut shell, &mut buffers, "Last part");
     assert_heading_is_at_the_top(&mut shell, &mut buffers);
 
-    let missing = "This file does not exist, or nak cannot open it.";
+    let missing = messages::CANNOT_OPEN;
     for (target, shown, route) in [
         ("/docs", "the index", "/docs/index.md"),
         ("/guide/index.md", missing, "/guide/index.md"),
@@ -436,7 +437,8 @@ fn a_code_block_keeps_its_lines_in_the_box_and_in_a_copy() {
         panic!("the code is cut into pieces");
     };
     assert!(second < widest && widest > 900 * 8);
-    assert_eq!(calculate_room(&shell, HORIZONTAL), widest - (768 - 2 * 16));
+    let code_box = solver.node_rect(find_view_element(shell.view(0), item_id("/code", 0)));
+    assert!(calculate_room(&shell, HORIZONTAL) >= widest - code_box.w);
 }
 
 // Catches a part of a page without its role or level, a summary that keeps its closed state, and a picture described by
@@ -591,7 +593,7 @@ fn a_page_past_the_limit_shows_as_plain_text_with_the_reason() {
     for line_end in ["\n", "\r\n"] {
         let source = format!("# first line\n{}", "- a\n".repeat(200_000)).replace('\n', line_end);
         let texts = draw_page("page-large", "a.md", &source);
-        assert_eq!(texts[0], TOO_LARGE);
+        assert_eq!(texts[0], messages::TOO_LARGE_TO_FORMAT);
         assert!(texts[1].starts_with(&format!("# first line{line_end}- a{line_end}")));
         assert!(texts.len() > 10 && texts.iter().all(|text| !text.ends_with(['\r', '\n'])));
     }
@@ -673,33 +675,26 @@ fn a_page_of_endless_nesting_or_open_marks_draws_its_text() {
     }
 }
 
-// Catches pages admitted by byte weights that exceed first-frame fuel, hot-frame throttle, or arena memory limits.
+// Catches pages of links that the byte weights admit past the first-frame fuel, the hot-frame throttle or the arena, as the
+// three tests after it do for the other kinds of pages.
 #[test]
-fn the_heaviest_pages_that_the_weights_let_through_stay_inside_every_limit() {
-    for name in [
-        "links",
-        "wide table",
-        "code",
-        "nested lists",
-        "numbers",
-        "rules in items",
-        "old line ends",
-        "quote marks",
-        "headings",
-        "addresses in angles",
-        "bare www",
-        "entities",
-        "pictures",
-        "picture tags",
-        "link tags",
-        "open tags",
-    ] {
-        let (_, unit) = PAGE_UNITS.iter().find(|(known, _)| *known == name).unwrap();
-        let cost = measure_page(&build_largest_page(unit));
-        assert!(cost.first_frame <= MAX_FIRST_FRAME, "{name} {cost:?}");
-        assert!(cost.later_frame < HOT_FRAME_INSTRUCTIONS, "{name} {cost:?}");
-        assert!(cost.arena_bytes < PAGE_ARENA_BYTES, "{name} {cost:?}");
-    }
+fn the_heaviest_pages_of_links_stay_inside_every_limit() {
+    check_heaviest_pages(["links", "addresses in angles", "bare www", "link tags"]);
+}
+
+#[test]
+fn the_heaviest_pages_of_blocks_stay_inside_every_limit() {
+    check_heaviest_pages(["wide table", "code", "nested lists", "rules in items"]);
+}
+
+#[test]
+fn the_heaviest_pages_of_line_marks_stay_inside_every_limit() {
+    check_heaviest_pages(["numbers", "old line ends", "quote marks", "headings"]);
+}
+
+#[test]
+fn the_heaviest_pages_of_pictures_and_tags_stay_inside_every_limit() {
+    check_heaviest_pages(["entities", "pictures", "picture tags", "open tags"]);
 }
 
 // Catches a large page parsing on the main thread, or a small page waiting on a worker.
@@ -733,6 +728,7 @@ fn pages_that_open_one_after_another_take_the_memory_of_one() {
 #[test]
 #[ignore]
 fn measure_viewer_pages() {
+    let dir = TempDir::create("page-cost");
     println!("page | bytes | first frame | later frame | arena bytes");
     let units = PAGE_UNITS
         .iter()
@@ -746,7 +742,7 @@ fn measure_viewer_pages() {
             first_frame,
             later_frame,
             arena_bytes,
-        } = measure_page(&source);
+        } = measure_page(&dir, &source);
         println!(
             "{name} | {} | {first_frame} | {later_frame} | {arena_bytes}",
             source.len()
@@ -779,8 +775,18 @@ pub(super) fn build_largest_page(unit: &str) -> String {
     build(count)
 }
 
-fn measure_page(source: &str) -> PageCost {
-    let dir = TempDir::create("page-cost");
+fn check_heaviest_pages(names: [&str; 4]) {
+    let dir = TempDir::create(&format!("page-cost-{}", names[0]));
+    for name in names {
+        let (_, unit) = PAGE_UNITS.iter().find(|(known, _)| *known == name).unwrap();
+        let cost = measure_page(&dir, &build_largest_page(unit));
+        assert!(cost.first_frame <= MAX_FIRST_FRAME, "{name} {cost:?}");
+        assert!(cost.later_frame < HOT_FRAME_INSTRUCTIONS, "{name} {cost:?}");
+        assert!(cost.arena_bytes < PAGE_ARENA_BYTES, "{name} {cost:?}");
+    }
+}
+
+fn measure_page(dir: &TempDir, source: &str) -> PageCost {
     let path = dir.path.join("a.md");
     fs::write(&path, source).unwrap();
     let mut shell = open_document(&path);

@@ -190,10 +190,10 @@ fn top_layers_paint_and_take_presses_above_the_page_in_the_order_of_the_frame() 
         write_modal_with_dropdown(ui);
     });
     solve(&mut solver, NO_POINTER);
-    let button = rect_of(&solver, MODAL_BUTTON);
     assert_eq!(solver.find_hot_id(5, 5), MODAL_BACKDROP);
     let first_item = item_id(ITEM_ID_NAME, 0);
-    assert_eq!(solver.find_hot_id(button.x + 5, button.y + button.h + 10), first_item);
+    let rect = rect_of(&solver, first_item);
+    assert_eq!(solver.find_hot_id(rect.x + rect.w / 2, rect.y + rect.h / 2), first_item);
 }
 
 // Catches a popover left in sight while its anchor scrolled out of its container, a context menu on a point hidden with
@@ -668,7 +668,8 @@ fn a_cut_menu_item_centers_its_label_and_its_tooltip_starts_at_its_first_line() 
     };
     let metrics = &mut DeterministicFonts::default().metrics;
     let cut = solver.find_cut_text(trigger, metrics).expect("the label is cut");
-    assert_eq!(cut.inner.min_x, rect.x + 8);
+    let [_, _, _, pad_left] = solver.elements()[index].padding.map(i32::from);
+    assert_eq!(cut.inner.min_x, rect.x + pad_left);
     assert!(cut.inner.min_y > rect.y && cut.inner.max_y == rect.y + rect.h);
 }
 

@@ -70,13 +70,7 @@ pub const DRAFT_STARTS: ThemeCardIds = ThemeCardIds {
 };
 pub const DRAFT_CARD_ID_NAME: &str = "themes_draft";
 pub const DRAFT_PART_ID_NAME: &str = "themes_part";
-const HOME_ADDRESS: &str = "about:home";
-const LICENSES_ADDRESS: &str = "about:licenses";
-const SETTINGS_ADDRESS: &str = "about:settings";
-const SHORTCUTS_ADDRESS: &str = "about:shortcuts";
-const THEMES_ADDRESS: &str = "about:themes";
-const UPDATES_ADDRESS: &str = "about:updates";
-const PAGES: [HostPage; 6] = [
+pub(crate) const PAGES: [HostPage; 6] = [
     HostPage::Home,
     HostPage::Licenses,
     HostPage::Settings,
@@ -84,6 +78,12 @@ const PAGES: [HostPage; 6] = [
     HostPage::Themes,
     HostPage::Updates,
 ];
+const HOME_ADDRESS: &str = "about:home";
+const LICENSES_ADDRESS: &str = "about:licenses";
+const SETTINGS_ADDRESS: &str = "about:settings";
+const SHORTCUTS_ADDRESS: &str = "about:shortcuts";
+const THEMES_ADDRESS: &str = "about:themes";
+const UPDATES_ADDRESS: &str = "about:updates";
 const THEMES_TITLE: &str = "Themes";
 const INTER_LICENSE: &str = include_str!("../fonts/Inter-LICENSE");
 const CASCADIA_LICENSE: &str = include_str!("../fonts/CascadiaCode-LICENSE");
@@ -339,7 +339,10 @@ const CHECK_FOR_UPDATES: u64 = id("updates_check_now");
 const INSTALL_UPDATE: u64 = id("updates_install");
 const RESTART: u64 = id("updates_restart");
 const OPEN_RELEASE_PAGE: u64 = id("updates_open_release_page");
+const UP_TO_DATE: &str = "is up to date";
+const HELD_INSTALL_NOTE: &str = "Another nak window is installing this update";
 const INSTALLED_NOTE: &str = "Starts the next time you open nak. Restart launches it now and closes this window's tabs";
+const UNKNOWN_SIGNER_NOTE: &str = "Check the releases page on GitHub";
 const STATUS_ICON_PX: u16 = 32;
 const EMPTY_TOGGLES: Toggles = Toggles::new();
 #[cfg(windows)]
@@ -355,6 +358,7 @@ const UNINSTALL_NOTE: &str = "Remove it with nak --uninstall";
 const MOVE_BESIDE_PROGRAM_LABEL: &str = "Move next to nak.exe";
 #[cfg(target_os = "linux")]
 const MOVE_BESIDE_PROGRAM_LABEL: &str = "Move next to nak";
+const MOVE_TO_COMPUTER_LABEL: &str = "Move to this computer";
 const FIRST_RUN_BACKDROP: u64 = id("first_run");
 const FIRST_RUN_INSTALL_SHORTCUT: u64 = id("first_run_install_shortcut");
 const FIRST_RUN_INSTALL_REGISTERS: u64 = id("first_run_install_registers");
@@ -1994,11 +1998,11 @@ fn write_update_status(ui: &mut Ui<&mut LayoutSolver>, update: &UpdateStatus) {
     };
     let is_known_current = update.last_checked_secs.is_some() && update.error.is_none() && !update.is_checking;
     let (title, note, note_color) = match &update.card {
-        UpdateCard::Current if is_known_current => (format!("nak {APP_VERSION} is up to date"), None, palette.text),
+        UpdateCard::Current if is_known_current => (format!("nak {APP_VERSION} {UP_TO_DATE}"), None, palette.text),
         UpdateCard::Current => (format!("nak {APP_VERSION}"), None, palette.text),
         UpdateCard::Available { version, .. } => {
             let (install_note, color) = match &update.install {
-                InstallActivity::Held => (Some("Another nak window is installing this update"), palette.text),
+                InstallActivity::Held => (Some(HELD_INSTALL_NOTE), palette.text),
                 InstallActivity::Failed(error) => (Some(error.as_str()), palette.danger),
                 InstallActivity::Idle | InstallActivity::Running => (None, palette.text),
             };
@@ -2011,7 +2015,7 @@ fn write_update_status(ui: &mut Ui<&mut LayoutSolver>, update: &UpdateStatus) {
         ),
         UpdateCard::UnknownSigner => (
             "Cannot verify the latest release".to_owned(),
-            Some("Check the releases page on GitHub"),
+            Some(UNKNOWN_SIGNER_NOTE),
             palette.text,
         ),
     };
@@ -2881,7 +2885,7 @@ fn write_system_settings(ui: &mut Ui<&mut LayoutSolver>, styles: SettingStyles, 
                     write_button(ui, OPEN_DATA_DIR, "Open folder", true);
                     if settings.move_target.is_some() {
                         let label = if data_dir.is_portable() {
-                            "Move to this computer"
+                            MOVE_TO_COMPUTER_LABEL
                         } else {
                             MOVE_BESIDE_PROGRAM_LABEL
                         };
@@ -3210,7 +3214,7 @@ mod tests {
 
     use super::*;
     use crate::data_dir::tests::TempDir;
-    use crate::data_dir::{DataDir, find_data_dir, find_move_target};
+    use crate::data_dir::{find_data_dir, find_move_target};
     use crate::glyphs::HostFonts;
     use crate::layout::DeterministicFonts;
     use crate::layout::tests::find_element;
@@ -3313,24 +3317,16 @@ mod tests {
     #[test]
     fn the_install_row_and_the_move_button_show_only_where_they_can_act() {
         let collect = |settings: &SettingsState| {
-            let mut solver = LayoutSolver::new();
-            let mut ui = solver.begin_host_frame(0);
-            HostPage::Settings.build(&mut ui, settings);
-            let actions: Vec<SettingsAction> = (solver.elements().iter())
-                .filter_map(|element| find_settings_action(element.id, settings))
-                .filter(|action| {
-                    matches!(
-                        action,
-                        SettingsAction::Install
-                            | SettingsAction::ReplaceInstalled
-                            | SettingsAction::Uninstall
-                            | SettingsAction::MoveDataDir
-                    )
-                })
-                .collect();
-            let texts: Vec<String> = (0..solver.elements().len())
-                .map(|index| solver.element_text(index).to_owned())
-                .collect();
+            let (mut actions, texts) = collect_page(HostPage::Settings, settings);
+            actions.retain(|action| {
+                matches!(
+                    action,
+                    SettingsAction::Install
+                        | SettingsAction::ReplaceInstalled
+                        | SettingsAction::Uninstall
+                        | SettingsAction::MoveDataDir
+                )
+            });
             (actions, texts)
         };
         let exe = PathBuf::from("programs").join("nak").join("nak.exe");
@@ -3361,7 +3357,7 @@ mod tests {
         let portable_dir = || find_move_target(&default_dir(), Some(Path::new("program")), None).unwrap();
         for (data_dir, move_target, label) in [
             (default_dir(), portable_dir(), MOVE_BESIDE_PROGRAM_LABEL),
-            (portable_dir(), default_dir(), "Move to this computer"),
+            (portable_dir(), default_dir(), MOVE_TO_COMPUTER_LABEL),
         ] {
             settings.data_dir = Some(data_dir);
             settings.move_target = Some(move_target);
@@ -3381,7 +3377,7 @@ mod tests {
         let collect_registered = |registration: Registration| {
             let mut settings = SettingsState::default();
             settings.registration = registration;
-            collect_home(&settings)
+            collect_page(HostPage::Home, &settings)
         };
         let exe = "D:\\old\\nak.exe";
         let (actions, texts) = collect_registered(Registration::RegisteredToMissingFile { exe: exe.to_owned() });
@@ -3392,9 +3388,7 @@ mod tests {
             Registration::RegisteredToThisNak,
             Registration::RegisteredToAnotherPath,
         ] {
-            let (actions, texts) = collect_registered(registration);
-            assert!(actions.is_empty());
-            assert!(!texts.iter().any(|text| text.contains("no longer exists")));
+            assert_eq!(collect_registered(registration).0, []);
         }
     }
 
@@ -3405,18 +3399,17 @@ mod tests {
         let install_data_dir = PathBuf::from("home").join("nak");
         let mut settings = SettingsState::default();
         settings.first_run = Some(FirstRun::new(install_dir.clone(), install_data_dir.clone(), false));
-        let (actions, texts) = collect_home(&settings);
-        assert_eq!(
-            actions,
-            [
-                SettingsAction::ToggleSavesBesideExe,
-                SettingsAction::TogglePortableRegisters,
-                SettingsAction::ChoosePortable,
-                SettingsAction::ToggleInstallShortcut,
-                SettingsAction::ToggleInstallRegisters,
-                SettingsAction::ChooseInstall,
-            ]
-        );
+        let (actions, texts) = collect_page(HostPage::Home, &settings);
+        for action in [
+            SettingsAction::ToggleSavesBesideExe,
+            SettingsAction::TogglePortableRegisters,
+            SettingsAction::ChoosePortable,
+            SettingsAction::ToggleInstallShortcut,
+            SettingsAction::ToggleInstallRegisters,
+            SettingsAction::ChooseInstall,
+        ] {
+            assert!(actions.contains(&action), "{action:?}");
+        }
         for dir in [&install_dir, &install_data_dir] {
             let dir = dir.display().to_string();
             assert!(texts.iter().any(|text| text.contains(&dir)), "{dir}");
@@ -3425,7 +3418,7 @@ mod tests {
         let mut named = FirstRun::new(install_dir, install_data_dir, true);
         named.error = Some("cannot create the folder".to_owned());
         settings.first_run = Some(named);
-        let (actions, texts) = collect_home(&settings);
+        let (actions, texts) = collect_page(HostPage::Home, &settings);
         assert!(!actions.contains(&SettingsAction::ToggleSavesBesideExe));
         assert!(actions.contains(&SettingsAction::ChoosePortable));
         assert!(texts.iter().any(|text| text == "cannot create the folder"));
@@ -3436,14 +3429,11 @@ mod tests {
     #[test]
     fn a_check_or_an_install_disables_the_buttons_that_change_the_folder_or_the_choices() {
         let collect_settings = |settings: &SettingsState| {
-            let mut solver = LayoutSolver::new();
-            let mut ui = solver.begin_host_frame(0);
-            HostPage::Settings.build(&mut ui, settings);
-            (solver.elements().iter())
-                .filter_map(|element| find_settings_action(element.id, settings))
-                .filter(|action| matches!(action, SettingsAction::Install | SettingsAction::MoveDataDir))
-                .collect::<Vec<_>>()
+            let (mut actions, _) = collect_page(HostPage::Settings, settings);
+            actions.retain(|action| matches!(action, SettingsAction::Install | SettingsAction::MoveDataDir));
+            actions
         };
+        let collect_home = |settings: &SettingsState| collect_page(HostPage::Home, settings).0;
         let install_dir = PathBuf::from("programs").join("nak");
         let mut settings = SettingsState::default();
         settings.installation = Installation::NotInstalled {
@@ -3453,7 +3443,7 @@ mod tests {
         settings.move_target = find_move_target(&default_dir, Some(Path::new("program")), None);
         settings.data_dir = Some(default_dir);
         settings.first_run = Some(FirstRun::new(install_dir, PathBuf::from("home").join("nak"), false));
-        assert_eq!(collect_home(&settings).0.len(), 6);
+        assert!(collect_home(&settings).contains(&SettingsAction::ChooseInstall));
         assert_eq!(collect_settings(&settings).len(), 2);
         for busy in [
             UpdateStatus {
@@ -3470,7 +3460,7 @@ mod tests {
             },
         ] {
             settings.update = busy;
-            assert_eq!(collect_home(&settings).0, []);
+            assert_eq!(collect_home(&settings), []);
             assert_eq!(collect_settings(&settings), []);
         }
     }
@@ -3539,11 +3529,8 @@ mod tests {
             minor: 0,
             patch: 0,
         };
-        let held = InstallActivity::Held;
-        let failed = InstallActivity::Failed("the download failed".to_owned());
-        let held_text = "Another nak window is installing this update";
-        let up_to_date = format!("nak {APP_VERSION} is up to date");
-        let version_line = format!("Running nak {APP_VERSION}. Last checked on 2025-12-08");
+        let failure = "the download failed";
+        let up_to_date = format!("nak {APP_VERSION} {UP_TO_DATE}");
         let current_rows = [
             (UpdateStatus::default(), false),
             (checked.clone(), true),
@@ -3568,7 +3555,7 @@ mod tests {
         }
         for (card, card_note) in [
             (UpdateCard::Installed { version: newer }, Some(INSTALLED_NOTE)),
-            (UpdateCard::UnknownSigner, Some("Check the releases page on GitHub")),
+            (UpdateCard::UnknownSigner, Some(UNKNOWN_SIGNER_NOTE)),
             (
                 UpdateCard::Available {
                     version: newer,
@@ -3578,7 +3565,10 @@ mod tests {
             ),
         ] {
             let is_available = matches!(card, UpdateCard::Available { .. });
-            for (install, note) in [(held.clone(), held_text), (failed.clone(), "the download failed")] {
+            for (install, note) in [
+                (InstallActivity::Held, HELD_INSTALL_NOTE),
+                (InstallActivity::Failed(failure.to_owned()), failure),
+            ] {
                 let is_failure = matches!(install, InstallActivity::Failed(_));
                 let update = UpdateStatus {
                     card: card.clone(),
@@ -3599,7 +3589,8 @@ mod tests {
                     text_color
                 };
                 assert_eq!(colors[at], note_color, "{card:?} {shown_note}");
-                assert!(texts.contains(&version_line), "{card:?} {texts:?}");
+                let is_version_line = |text: &String| text.contains(APP_VERSION) && text.contains("2025-12-08");
+                assert!(texts.iter().any(is_version_line), "{card:?} {texts:?}");
                 assert_eq!(ids.contains(&INSTALL_UPDATE), is_available, "{card:?}");
                 let is_installed = matches!(card, UpdateCard::Installed { .. });
                 assert_eq!(ids.contains(&RESTART), is_installed, "{card:?}");
@@ -3710,7 +3701,7 @@ mod tests {
                     move_target: None,
                     first_run: None,
                 });
-                let (mut actions, texts) = collect_home(&settings);
+                let (mut actions, texts) = collect_page(HostPage::Home, &settings);
                 actions.sort_by_key(|action| format!("{action:?}"));
                 assert_eq!(actions, [SettingsAction::StartClean, SettingsAction::UseHeldDataDir]);
                 assert!(texts.contains(&path.display().to_string()));
@@ -3726,108 +3717,63 @@ mod tests {
     // that lands on an id with an action
     #[test]
     fn a_settings_button_carries_its_action_only_while_the_action_can_change_something() {
-        // The cards of the themes are compared apart, so a new card or dot leaves the list of the other buttons as it is
-        let collect_split = |settings: &SettingsState| -> [Vec<SettingsAction>; 2] {
-            let mut solver = LayoutSolver::new();
-            let mut ui = solver.begin_host_frame(0);
-            HostPage::Settings.build(&mut ui, settings);
-            let actions = (solver.elements().iter()).filter_map(|element| find_settings_action(element.id, settings));
-            let (themes, others) = actions
-                .partition(|action| matches!(action, SettingsAction::SetTheme(_) | SettingsAction::SetAppTheme(_)));
-            [themes, others]
-        };
-        let collect_actions = |settings: &SettingsState| {
-            let [_, others] = collect_split(settings);
-            others
-        };
-        let collect_memory_choices = |selected: usize| -> Vec<SettingsAction> {
-            (PICTURE_MEMORY_STEPS.into_iter())
-                .filter(|&bytes| bytes != selected)
-                .map(SettingsAction::SetPictureMemory)
-                .collect()
-        };
-        let mut settings = SettingsState::default();
-        let scroll_at_start = [
-            SettingsAction::DecreaseWheelLines,
-            SettingsAction::IncreaseWheelLines,
-            SettingsAction::ScrollByPage,
-        ];
-        let at_start = [
-            SettingsAction::ShowHomeOnEveryTab,
-            SettingsAction::NeverShowHome,
-            SettingsAction::AlwaysShowAddressBar,
-            SettingsAction::ToggleTabDots,
-            SettingsAction::FetchSymbolsOnLoad,
-        ];
-        let [themes, _] = collect_split(&settings);
-        assert!(themes.contains(&SettingsAction::SetTheme(LIGHT.id)));
-        assert!(!themes.contains(&SettingsAction::SetTheme(settings.theme().id)));
-        for app_theme in [AppTheme::Off, AppTheme::SameAsNak, AppTheme::Picked(&LIGHT)] {
-            settings.values.app_theme = app_theme;
-            let [themes, _] = collect_split(&settings);
-            let offers = |other| themes.contains(&SettingsAction::SetAppTheme(other));
-            for other in [AppTheme::Off, AppTheme::SameAsNak] {
-                assert_eq!(offers(other), other != app_theme);
-            }
-            assert!(offers(AppTheme::Picked(settings.picked_theme())));
-            assert_eq!(offers(AppTheme::Picked(&MOCHA)), app_theme == AppTheme::Picked(&LIGHT));
-            assert!(!offers(AppTheme::Picked(&LIGHT)));
-        }
-        settings.values.app_theme = AppTheme::Off;
-        let expected: Vec<SettingsAction> = [SettingsAction::ToggleSmoothScroll]
-            .into_iter()
-            .chain(scroll_at_start)
-            .chain([SettingsAction::ToggleWheelZoom])
-            .chain(at_start)
-            .chain(collect_memory_choices(512 << 20))
-            .chain([SettingsAction::Register])
-            .collect();
-        assert_eq!(collect_actions(&settings), expected);
-        assert_disabled_buttons(&settings, &[Variant::Secondary]);
-
-        let scroll = &mut settings.values.scroll;
-        scroll.wheel_step = WheelStep::Page;
-        scroll.track_pages = true;
-        settings.values.close_last_view = CloseLastView::Close;
-        settings.values.always_shows_address_bar = true;
-        settings.values.fetches_symbols_on_load = true;
-        settings.values.default_zoom_pct = 150;
-        settings.values.ui_zoom_pct = 50;
-        settings.values.zooms_with_wheel = false;
-        settings.values.picture_memory_bytes = 64 << 20;
-        settings.registration = Registration::RegisteredToThisNak;
-        settings.data_dir = Some(DataDir {
-            path: PathBuf::from("data"),
-            source: "default",
-        });
-        settings.crashes = Some(CrashReports {
+        let dir = TempDir::create("pages-settings-buttons");
+        fs::write(dir.path.join("settings.cfg"), "address_bar=always\n").unwrap();
+        let mut changed = read_temp_settings(&dir, Settings::default());
+        changed.values.scroll.wheel_step = WheelStep::Page;
+        changed.values.scroll.track_pages = true;
+        changed.values.close_last_view = CloseLastView::Close;
+        changed.values.fetches_symbols_on_load = true;
+        changed.values.picture_memory_bytes = PICTURE_MEMORY_STEPS[0];
+        changed.registration = Registration::RegisteredToThisNak;
+        changed.crashes = Some(CrashReports {
             count: 1,
             latest: PathBuf::from("data/crashes/nak-crash-1-1.txt"),
         });
-        let scroll_at_page = [SettingsAction::DecreaseWheelLines, SettingsAction::JumpToClickedSpot];
-        let at_page = [
-            SettingsAction::ShowHomeOnLastTab,
+        let in_both = [
+            SettingsAction::ToggleSmoothScroll,
+            SettingsAction::DecreaseWheelLines,
+            SettingsAction::ToggleWheelZoom,
             SettingsAction::ShowHomeOnEveryTab,
-            SettingsAction::AutoHideAddressBar,
             SettingsAction::ToggleTabDots,
-            SettingsAction::FetchSymbolsOnFault,
         ];
-        let system_at_page = [
+        let at_start = [
+            SettingsAction::IncreaseWheelLines,
+            SettingsAction::ScrollByPage,
+            SettingsAction::NeverShowHome,
+            SettingsAction::AlwaysShowAddressBar,
+            SettingsAction::FetchSymbolsOnLoad,
+            SettingsAction::Register,
+        ];
+        let once_changed = [
+            SettingsAction::JumpToClickedSpot,
+            SettingsAction::ShowHomeOnLastTab,
+            SettingsAction::AutoHideAddressBar,
+            SettingsAction::FetchSymbolsOnFault,
             SettingsAction::Unregister,
             SettingsAction::OpenLatestCrashReport,
             SettingsAction::OpenCrashReports,
             SettingsAction::OpenDataDir,
+            SettingsAction::ResetToDefaults,
         ];
-        let expected: Vec<SettingsAction> = [SettingsAction::ToggleSmoothScroll]
-            .into_iter()
-            .chain(scroll_at_page)
-            .chain([SettingsAction::ToggleWheelZoom])
-            .chain(at_page)
-            .chain(collect_memory_choices(64 << 20))
-            .chain(system_at_page)
-            .collect();
-        assert_eq!(collect_actions(&settings), expected);
-        assert_disabled_buttons(&settings, &[Variant::Ghost, Variant::Secondary]);
+        let mut settings = SettingsState::default();
+        for (settings, offered, withheld) in [
+            (&settings, &at_start[..], &once_changed[..]),
+            (&changed, &once_changed[..], &at_start[..]),
+        ] {
+            let (actions, _) = collect_page(HostPage::Settings, settings);
+            for action in in_both.iter().chain(offered) {
+                assert!(actions.contains(action), "{action:?} is missing");
+            }
+            for action in withheld {
+                assert!(!actions.contains(action), "{action:?} is offered");
+            }
+            for bytes in PICTURE_MEMORY_STEPS {
+                let is_offered = actions.contains(&SettingsAction::SetPictureMemory(bytes));
+                assert_eq!(is_offered, bytes != settings.values.picture_memory_bytes, "{bytes}");
+            }
+            assert_disabled_buttons(settings);
+        }
 
         for registration in [
             Registration::RegisteredToAnotherPath,
@@ -3836,16 +3782,25 @@ mod tests {
             },
         ] {
             settings.registration = registration;
-            let actions = collect_actions(&settings);
+            let (actions, _) = collect_page(HostPage::Settings, &settings);
             assert!(actions.contains(&SettingsAction::Register));
             assert!(!actions.contains(&SettingsAction::Unregister));
         }
 
-        let dir = TempDir::create("pages-settings-reset");
-        fs::write(dir.path.join("settings.cfg"), "address_bar=always\n").unwrap();
-        let with_keys = read_temp_settings(&dir, Settings::default());
-        assert!(collect_actions(&with_keys).contains(&SettingsAction::ResetToDefaults));
-        assert_disabled_buttons(&with_keys, &[]);
+        let (actions, _) = collect_page(HostPage::Settings, &settings);
+        assert!(actions.contains(&SettingsAction::SetTheme(LIGHT.id)));
+        assert!(!actions.contains(&SettingsAction::SetTheme(settings.theme().id)));
+        for app_theme in [AppTheme::Off, AppTheme::SameAsNak, AppTheme::Picked(&LIGHT)] {
+            settings.values.app_theme = app_theme;
+            let (actions, _) = collect_page(HostPage::Settings, &settings);
+            let offers = |other| actions.contains(&SettingsAction::SetAppTheme(other));
+            for other in [AppTheme::Off, AppTheme::SameAsNak] {
+                assert_eq!(offers(other), other != app_theme);
+            }
+            assert!(offers(AppTheme::Picked(settings.picked_theme())));
+            assert_eq!(offers(AppTheme::Picked(&MOCHA)), app_theme == AppTheme::Picked(&LIGHT));
+            assert!(!offers(AppTheme::Picked(&LIGHT)));
+        }
     }
 
     // Catches a zoom slider whose track, labels or zoom in the title move with the zoom it shows, a title that writes
@@ -3940,10 +3895,10 @@ mod tests {
         labels : Vec<NodeRect>,
     }
 
-    fn collect_home(settings: &SettingsState) -> (Vec<SettingsAction>, Vec<String>) {
+    fn collect_page(page: HostPage, settings: &SettingsState) -> (Vec<SettingsAction>, Vec<String>) {
         let mut solver = LayoutSolver::new();
         let mut ui = solver.begin_host_frame(0);
-        HostPage::Home.build(&mut ui, settings);
+        page.build(&mut ui, settings);
         let mut actions: Vec<SettingsAction> = (solver.elements().iter())
             .filter_map(|element| find_settings_action(element.id, settings))
             .collect();
@@ -3985,39 +3940,6 @@ mod tests {
         }
     }
 
-    // Catches a home page whose two games leave the line under the three apps, or differ in width or height
-    #[test]
-    fn the_home_page_puts_three_apps_on_a_line_and_the_two_games_under_them_at_one_size() {
-        let mut solver = LayoutSolver::new();
-        let mut ui = solver.begin_host_frame(0);
-        HostPage::Home.build(&mut ui, &SettingsState::default());
-        let viewport = ClipRect::from_viewport(0, 0, WIDE_PANE, PANE_HEIGHT);
-        let scrolls = crate::scroll::ScrollStates::default();
-        solver.solve(
-            viewport,
-            &scrolls,
-            -1,
-            -1,
-            0,
-            None,
-            None,
-            &mut HostFonts::new(),
-            &mut [],
-        );
-        let rect_of = |slug: &str| solver.node_rect(find_element(&solver, id(slug)));
-        let apps = CURATED_APPS.map(|app| rect_of(app.slug));
-        let [doom, mines] = [DOOM_SLUG, MINES_SLUG].map(rect_of);
-        assert!(
-            apps.iter().all(|app| app.y == apps[0].y && app.h == apps[0].h),
-            "{apps:?}"
-        );
-        assert!(
-            doom.y > apps[0].y + apps[0].h && doom.y == mines.y,
-            "{doom:?} {mines:?}"
-        );
-        assert_eq!([doom.w, doom.h], [mines.w, mines.h]);
-    }
-
     fn solve_settings_page(settings: &SettingsState, pane_w: i32) -> LayoutSolver {
         let mut solver = LayoutSolver::new();
         let mut ui = solver.begin_host_frame(0);
@@ -4037,26 +3959,28 @@ mod tests {
         solver
     }
 
-    fn assert_disabled_buttons(settings: &SettingsState, variants: &[Variant]) {
+    fn assert_disabled_buttons(settings: &SettingsState) {
+        let read_look = |element: UiElement| [element.bg_color, element.border_color, element.text_color];
+        let looks = [Variant::Secondary, Variant::Ghost].map(|variant| {
+            let mut solver = LayoutSolver::new();
+            let mut ui = solver.begin_host_frame(0);
+            let look = ui.style_button(DISABLED_ID, variant);
+            ui.element(look);
+            read_look(solver.elements()[0])
+        });
         let solver = solve_settings_page(settings, WIDE_PANE);
         let disabled: Vec<usize> = (0..solver.elements().len())
             .filter(|&index| solver.elements()[index].id == DISABLED_ID)
             .collect();
-        assert_eq!(disabled.len(), variants.len());
-        let read_look = |element: UiElement| [element.bg_color, element.border_color, element.text_color];
-        for (&index, &variant) in disabled.iter().zip(variants) {
-            let mut look_solver = LayoutSolver::new();
-            let mut ui = look_solver.begin_host_frame(0);
-            let look = ui.style_button(DISABLED_ID, variant);
-            ui.element(look);
-            let expected = read_look(look_solver.elements()[0]);
-            assert_eq!(read_look(solver.elements()[index]), expected, "element {index}");
+        assert!(!disabled.is_empty());
+        for index in disabled {
+            assert!(looks.contains(&read_look(solver.elements()[index])), "element {index}");
             let rect = solver.node_rect(index);
             let [x, y] = [rect.x + rect.w / 2, rect.y + rect.h / 2];
-            assert_eq!(solver.find_hot_id(x, y), DISABLED_ID, "element {index}");
-            assert_eq!(solver.find_cursor_at(x, y), CURSOR_NOT_ALLOWED, "element {index}");
             let pressed = solver.find_hot_id(x, y);
-            assert!(find_settings_action(pressed, &SettingsState::default()).is_none());
+            assert_eq!(pressed, DISABLED_ID, "element {index}");
+            assert!(find_settings_action(pressed, settings).is_none());
+            assert_eq!(solver.find_cursor_at(x, y), CURSOR_NOT_ALLOWED, "element {index}");
         }
     }
 

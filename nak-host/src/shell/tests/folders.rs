@@ -5,6 +5,7 @@ use crate::pages::CatalogRow;
 use crate::view::RequestRow;
 
 use super::documents::{document, open_document, wait_for_text};
+use super::pages::messages::{CANNOT_OPEN, NO_PAGES};
 use super::pages::{PAGE_ARENA_BYTES, build_largest_page, collect_texts, measure_arena};
 use super::sites::{open_served, pack_site};
 use super::*;
@@ -12,7 +13,6 @@ use super::*;
 const MENU_ID: u64 = id("/menu_box");
 const MENU_BUTTON: u64 = id("/menu_button");
 const MENU_ROW: &str = "/menu";
-const WIDE: u32 = 896;
 const FILLER: &str = "line\n\n";
 const ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../guests/showcase/assets");
 
@@ -116,7 +116,7 @@ fn folder_opens_first_page_unless_apps_exist_without_index() {
     let dir = TempDir::create("folder-below");
     fs::create_dir(dir.path.join("docs")).unwrap();
     let mut shell = open_folder(&dir, ROOT_ROUTE);
-    wait_for_text(&mut shell, &mut FrameBuffers::new(), "This folder has no pages.");
+    wait_for_text(&mut shell, &mut FrameBuffers::new(), NO_PAGES);
     fs::write(dir.path.join("docs").join("a.md"), "page a").unwrap();
     let mut shell = open_folder(&dir, ROOT_ROUTE);
     wait_for_text(&mut shell, &mut FrameBuffers::new(), "page a");
@@ -197,8 +197,14 @@ fn menu_keeps_scroll_on_click_and_tracks_external_navigation() {
     settle(&mut shell, &mut buffers, 1280);
     let read_menu_scroll = |shell: &Shell| shell.view(0).input.scrolls.find_offset(MENU_ID)[VERTICAL];
     let offset = read_menu_scroll(&shell);
-    assert!(offset > 150 * 20, "{offset}");
-    for width in [WIDE - 1, 1280] {
+    let assert_row_is_on_screen = |shell: &Shell, page: u32| {
+        let row = find_view_rect(shell, item_id(MENU_ROW, page));
+        assert!(row.y >= shell.body_rect.min_y && row.y < 800, "{row:?}");
+    };
+    assert!(offset > 0);
+    assert_row_is_on_screen(&shell, 150);
+    let narrow = find_menu_width(&shell) - 1;
+    for width in [narrow, 1280] {
         settle(&mut shell, &mut buffers, width);
     }
     assert_eq!(read_menu_scroll(&shell), offset);
@@ -212,8 +218,7 @@ fn menu_keeps_scroll_on_click_and_tracks_external_navigation() {
     shell.follow_link_target(0, Ok("/5.md".to_owned()), LinkOpening::Here, 1280, 800);
     wait_for_text(&mut shell, &mut buffers, "Title 5");
     settle(&mut shell, &mut buffers, 1280);
-    let row = find_view_rect(&shell, item_id(MENU_ROW, 5));
-    assert!(row.y >= shell.body_rect.min_y && row.y < 800, "{row:?}");
+    assert_row_is_on_screen(&shell, 5);
 }
 
 // Catches a folder not opening its first menu page, the home page having two routes or adding a history step from its
@@ -304,9 +309,11 @@ fn narrow_view_toggles_menu_drawer_and_keeps_parts_and_table_heads_under_its_bar
     let mut buffers = FrameBuffers::new();
     wait_for_text(&mut shell, &mut buffers, "page a");
     let has_menu = |shell: &Shell| shell.view(0).solver().find_element_by_ids(MENU_ID, None).is_some();
-    settle(&mut shell, &mut buffers, WIDE);
+    settle(&mut shell, &mut buffers, 1280);
+    let wide = find_menu_width(&shell);
+    settle(&mut shell, &mut buffers, wide);
     assert!(has_menu(&shell));
-    let narrow = WIDE - 1;
+    let narrow = wide - 1;
     settle(&mut shell, &mut buffers, narrow);
     assert!(!has_menu(&shell));
 
@@ -338,7 +345,7 @@ fn narrow_view_toggles_menu_drawer_and_keeps_parts_and_table_heads_under_its_bar
 
     let into_table = shell.view(0).read_root_scroll() + 1_000;
     shell.view_mut(0).scroll_root_to(into_table);
-    for (width, top) in [(narrow, bar_end), (WIDE, shell.body_rect.min_y)] {
+    for (width, top) in [(narrow, bar_end), (wide, shell.body_rect.min_y)] {
         settle(&mut shell, &mut buffers, width);
         let view = shell.view(0);
         let head = view
@@ -425,11 +432,7 @@ fn created_page_appears_after_missing_link_and_deleted_page_stays() {
     fs::write(dir.path.join("a.md"), "page a").unwrap();
     let mut shell = open_folder(&dir, "/guide");
     let mut buffers = FrameBuffers::new();
-    wait_for_text(
-        &mut shell,
-        &mut buffers,
-        "This file does not exist, or nak cannot open it.",
-    );
+    wait_for_text(&mut shell, &mut buffers, CANNOT_OPEN);
     fs::write(dir.path.join("guide.md"), "the guide").unwrap();
     wait_for_text(&mut shell, &mut buffers, "the guide");
     let count_failures = |shell: &Shell| {
@@ -527,10 +530,17 @@ fn settle(shell: &mut Shell, buffers: &mut FrameBuffers, width: u32) {
         shell.receive_worker_replies();
         shell.devtools.timings.guest_instructions = 0;
         buffers.draw_at(shell, width, 800);
-        let is_idle = shell.devtools.timings.guest_instructions == 0;
+        let view = shell.view(0);
+        let is_waiting = view.waits_for_network() || view.is_in_flight();
+        let is_idle = shell.devtools.timings.guest_instructions == 0 && !is_waiting;
         idle_draws = if is_idle { idle_draws + 1 } else { 0 };
         thread::sleep(LOAD_POLL_WAIT);
     }
+}
+
+// The least width of a View that shows the menu beside the page, read from a frame that shows it
+fn find_menu_width(shell: &Shell) -> u32 {
+    shell.view(0).solver().valid_ranges()[0][0].into()
 }
 
 fn find_view_rect(shell: &Shell, id: u64) -> NodeRect {

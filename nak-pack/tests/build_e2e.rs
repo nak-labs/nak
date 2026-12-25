@@ -81,38 +81,12 @@ impl Drop for TempFolder {
 }
 
 #[test]
-fn build_packs_the_app_beside_its_manifest_with_paths_from_the_start_folder() {
+fn build_names_a_missing_link_script_and_once_it_is_added_packs_the_app_beside_its_manifest() {
     let root = TempFolder::new("template");
     let app = root.0.join("app");
-    write_app(&app, &[("src/main.rs", read_hello_source())], true);
-    write_key(&root.0.join("my.key"));
-    let output = run_nak_pack(
-        &root.0,
-        &[
-            "build",
-            "--manifest-path",
-            "app/Cargo.toml",
-            "--key",
-            "my.key",
-            "--",
-            "--offline",
-        ],
-    );
-    assert_success(&output);
-    assert!(app.join("my-app.nak").is_file());
-    assert!(app.join("my-app.sym").is_file());
-    assert_success(&run_nak_pack(&root.0, &["verify", "app/my-app.nak"]));
-}
-
-#[test]
-fn build_without_the_link_script_names_the_config_line_and_builds_once_it_is_added() {
-    let root = TempFolder::new("no-link-script");
-    let app = root.0.join("app");
     write_app(&app, &[("src/main.rs", read_hello_source())], false);
-    let key_path = root.0.join("my.key");
-    write_key(&key_path);
-    let key = key_path.to_str().unwrap();
-    let output = run_nak_pack(&app, &["build", "--key", key, "--", "--offline"]);
+    write_key(&root.0.join("my.key"));
+    let output = build_app(&root.0, &[]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
     let stderr = stderr_of(&output);
     assert!(
@@ -122,8 +96,10 @@ fn build_without_the_link_script_names_the_config_line_and_builds_once_it_is_add
     assert!(!app.join("my-app.nak").exists());
     assert!(!app.join("my-app.sym").exists());
     write_config(&app, true);
-    assert_success(&run_nak_pack(&app, &["build", "--key", key, "--", "--offline"]));
+    assert_success(&build_app(&root.0, &[]));
     assert!(app.join("my-app.nak").is_file());
+    assert!(app.join("my-app.sym").is_file());
+    assert_success(&run_nak_pack(&root.0, &["verify", "app/my-app.nak"]));
 }
 
 // Catches a wrong line for two panics that LLVM merged into one call, in an app without the settings of the template.
@@ -132,10 +108,8 @@ fn a_panic_call_that_stands_for_two_lines_gets_only_the_name_of_its_function() {
     let root = TempFolder::new("merged-panics");
     let app = root.0.join("app");
     write_app(&app, &[("src/main.rs", TWO_PANICS.to_owned())], true);
-    let key_path = root.0.join("my.key");
-    write_key(&key_path);
-    let key = key_path.to_str().unwrap();
-    assert_success(&run_nak_pack(&app, &["build", "--key", key, "--", "--offline"]));
+    write_key(&root.0.join("my.key"));
+    assert_success(&build_app(&root.0, &[]));
     let table = fs::read_to_string(app.join("my-app.sym")).unwrap();
     let function = table.lines().find(|line| line.ends_with(" my_app::take_two")).unwrap();
     let (addr, size) = function.split_once(' ').unwrap();
@@ -145,14 +119,14 @@ fn a_panic_call_that_stands_for_two_lines_gets_only_the_name_of_its_function() {
     let mut found = vec![None; pcs.len()];
     find_symbols(table.as_bytes(), &pcs, &mut found);
     let places: Vec<_> = found.iter().map(|found| found.unwrap().place).collect();
-    assert_eq!(places.iter().filter(|place| place.is_none()).count(), 1, "{table}");
+    assert!(places.iter().any(Option::is_none), "{table}");
     for line in [12, 13, 14] {
         assert!(places.iter().flatten().any(|place| place.line == line), "{table}");
     }
 }
 
 #[test]
-fn build_refuses_out_for_two_binaries_before_writing_and_packs_both_without_it() {
+fn build_of_two_binaries_refuses_out_and_lists_the_first_one_when_the_second_cannot_be_written() {
     let root = TempFolder::new("two-binaries");
     let app = root.0.join("app");
     let source = read_hello_source();
@@ -162,76 +136,30 @@ fn build_refuses_out_for_two_binaries_before_writing_and_packs_both_without_it()
         true,
     );
     write_key(&root.0.join("my.key"));
-    let output = run_nak_pack(
-        &root.0,
-        &[
-            "build",
-            "--manifest-path",
-            "app/Cargo.toml",
-            "--key",
-            "my.key",
-            "--out",
-            "one.nak",
-            "--",
-            "--offline",
-        ],
-    );
+    let output = build_app(&root.0, &["--out", "one.nak"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
     let stderr = stderr_of(&output);
     assert!(
         stderr.contains("--out applies to one binary, and cargo built 2: first, second"),
         "{stderr}"
     );
-    for path in [root.0.join("one.nak"), app.join("first.nak"), app.join("second.nak")] {
+    let [first, second] = ["first.nak", "second.nak"].map(|name| app.join(name));
+    for path in [&root.0.join("one.nak"), &first, &second] {
         assert!(!path.exists(), "{}", path.display());
     }
-    assert_success(&run_nak_pack(
-        &root.0,
-        &[
-            "build",
-            "--manifest-path",
-            "app/Cargo.toml",
-            "--key",
-            "my.key",
-            "--",
-            "--offline",
-        ],
-    ));
-    assert!(app.join("first.nak").is_file());
-    assert!(app.join("second.nak").is_file());
-}
-
-#[test]
-fn a_failed_write_of_the_second_binary_lists_the_first_one_already_written() {
-    let root = TempFolder::new("failed-write");
-    let app = root.0.join("app");
-    let source = read_hello_source();
-    write_app(
-        &app,
-        &[("src/bin/first.rs", source.clone()), ("src/bin/second.rs", source)],
-        true,
-    );
-    fs::create_dir_all(app.join("second.nak")).unwrap();
-    write_key(&root.0.join("my.key"));
-    let output = run_nak_pack(
-        &root.0,
-        &[
-            "build",
-            "--manifest-path",
-            "app/Cargo.toml",
-            "--key",
-            "my.key",
-            "--",
-            "--offline",
-        ],
-    );
+    fs::create_dir_all(&second).unwrap();
+    let output = build_app(&root.0, &[]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
     let stderr = stderr_of(&output);
     assert!(
         stderr.contains("second.nak") && stderr.contains("first.nak"),
         "{stderr}"
     );
-    assert!(app.join("first.nak").is_file());
+    assert!(first.is_file());
+    fs::remove_file(&first).unwrap();
+    fs::remove_dir(&second).unwrap();
+    assert_success(&build_app(&root.0, &[]));
+    assert!(first.is_file() && second.is_file());
 }
 
 #[test]
@@ -753,6 +681,11 @@ fn write_app(app: &Path, sources: &[(&str, String)], has_link_script: bool) {
         fs::write(path, text).unwrap();
     }
     write_config(app, has_link_script);
+}
+
+fn build_app(root: &Path, args: &[&str]) -> Output {
+    let head = ["build", "--manifest-path", "app/Cargo.toml", "--key", "my.key"];
+    run_nak_pack(root, &[&head, args, &["--", "--offline"]].concat())
 }
 
 fn write_config(app: &Path, has_link_script: bool) {

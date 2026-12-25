@@ -103,6 +103,12 @@ unimplemented = "warn"
 unreachable = "warn"
 unwrap_used = "warn"
 
+# @PERF The tests run about four times faster. `lto = false` still optimizes across the codegen units, which makes the
+# rebuild after a changed line 20 s long, and `off` leaves it at the 7 s of an unoptimized build
+[profile.dev]
+opt-level = 1
+lto = "off"
+
 [profile.dev.package.curve25519-dalek]
 opt-level = 3
 

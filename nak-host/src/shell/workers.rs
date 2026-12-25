@@ -259,6 +259,18 @@ impl RenderWorkers {
             .expect("the shell keeps a receiver of its replies");
     }
 
+    /// Whether the deadline of this frame passes before a job comes back. Panics after `give_up` without a reply, since
+    /// a frame that did not arm its deadline gets none.
+    pub(super) fn wait_for_deadline(&mut self, give_up: Duration) -> bool {
+        while !self.has_deadline_passed {
+            let reply = (self.replies.recv_timeout(give_up)).expect("the frame armed its deadline");
+            if self.accept_reply(reply).is_some() {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(super) fn return_job(&mut self, job: RenderJob) {
         self.in_flight += 1;
         self.reply_sender
@@ -270,9 +282,8 @@ impl RenderWorkers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::test_support::LOAD_WAIT;
     use crate::view::tests::build_hidden_job;
-
-    const LATER_DEADLINE: Duration = Duration::from_millis(50);
 
     // Catches a deadline thread that never answers, which turns every frame of the app into a wait for all of its
     // jobs, and the expiry of an earlier frame that cuts the wait of a later frame short.
@@ -281,11 +292,12 @@ mod tests {
         let mut workers = RenderWorkers::new(Arc::new(Mutex::new(None)));
         workers.start_frame();
         workers.arm_deadline(Some(Duration::ZERO));
+        let expiry = (workers.replies.recv_timeout(LOAD_WAIT)).expect("the deadline thread answers");
         workers.start_frame();
-        let armed = Instant::now();
-        workers.arm_deadline(Some(LATER_DEADLINE));
+        assert!(workers.accept_reply(expiry).is_none() && !workers.has_deadline_passed());
+        workers.arm_deadline(Some(Duration::ZERO));
+        assert!(workers.wait_for_deadline(LOAD_WAIT));
         assert!(workers.receive_job(true).is_none());
-        assert!(armed.elapsed() >= LATER_DEADLINE);
     }
 
     // Catches hidden jobs that take every worker, so a frame on screen waits behind background tabs that answer their

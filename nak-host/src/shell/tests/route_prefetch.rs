@@ -333,8 +333,3 @@ fn read_route(shell: &Shell) -> String {
     let guest = shell.view(0).guest().expect("a guest runs");
     guest.remote().expect("a remote guest").route().to_owned()
 }
-
-fn has_text(shell: &Shell, text: &str) -> bool {
-    let solver = shell.view(0).solver();
-    (0..solver.elements().len()).any(|index| solver.element_text(index) == text)
-}

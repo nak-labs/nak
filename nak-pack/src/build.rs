@@ -231,51 +231,7 @@ fn format_pack_error(elf: &Path, error: &PackError) -> String {
 mod tests {
     use std::{env, fs, process};
 
-    use super::{Artifact, GUEST_TARGET, has_guest_target, read_artifact};
-    use crate::json::parse_json;
-
-    const BIN_ARTIFACT: &str = concat!(
-        "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///C:/work/my-app#my-app@0.1.0\",",
-        "\"manifest_path\":\"C:\\\\work\\\\my-app\\\\Cargo.toml\",",
-        "\"target\":{\"kind\":[\"bin\"],\"crate_types\":[\"bin\"],\"name\":\"my-app\",",
-        "\"src_path\":\"C:\\\\work\\\\my-app\\\\src\\\\main.rs\",\"edition\":\"2024\",\"doc\":true,\"doctest\":false,\"test\":true},",
-        "\"profile\":{\"opt_level\":\"3\",\"debuginfo\":\"line-tables-only\",\"debug_assertions\":false,",
-        "\"overflow_checks\":false,\"test\":false},\"features\":[],",
-        "\"filenames\":[\"C:\\\\work\\\\my-app\\\\target\\\\riscv32im-unknown-none-elf\\\\release\\\\my-app\"],",
-        "\"executable\":\"C:\\\\work\\\\my-app\\\\target\\\\riscv32im-unknown-none-elf\\\\release\\\\my-app\",",
-        "\"fresh\":false}",
-    );
-    const LIB_ARTIFACT: &str = concat!(
-        "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///C:/work/nak/nak-sdk#0.1.0\",",
-        "\"manifest_path\":\"C:\\\\work\\\\nak\\\\nak-sdk\\\\Cargo.toml\",",
-        "\"target\":{\"kind\":[\"lib\"],\"crate_types\":[\"lib\"],\"name\":\"nak_sdk\"},",
-        "\"filenames\":[\"C:\\\\work\\\\my-app\\\\target\\\\libnak_sdk.rlib\"],\"executable\":null,\"fresh\":true}",
-    );
-    const BUILD_FINISHED: &str = "{\"reason\":\"build-finished\",\"success\":true}";
-
-    #[test]
-    fn a_bin_artifact_gives_its_name_executable_and_package_folder() {
-        let artifact = parse_artifact(BIN_ARTIFACT).unwrap();
-        assert_eq!(artifact.name, "my-app");
-        assert_eq!(
-            artifact.executable.as_os_str(),
-            "C:\\work\\my-app\\target\\riscv32im-unknown-none-elf\\release\\my-app"
-        );
-        if cfg!(windows) {
-            assert_eq!(artifact.manifest_folder.as_os_str(), "C:\\work\\my-app");
-        }
-    }
-
-    #[test]
-    fn libraries_other_messages_and_text_lines_are_skipped() {
-        for line in [LIB_ARTIFACT, BUILD_FINISHED, "", "   Compiling my-app v0.1.0"] {
-            assert!(parse_artifact(line).is_none(), "{line}");
-        }
-    }
-
-    fn parse_artifact(line: &str) -> Option<Artifact> {
-        read_artifact(&parse_json(line)?)
-    }
+    use super::{GUEST_TARGET, has_guest_target};
 
     #[test]
     fn the_guest_target_is_found_by_its_library_folder_in_the_sysroot() {

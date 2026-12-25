@@ -17,6 +17,7 @@ fn a_request_parked_at_0_starts_the_clock_at_1_g_and_reads_level_1_at_2_g_and_le
     let at = |seconds| calculate_window(start, start + Duration::from_secs(seconds));
     assert_eq!(at(0), 1);
     assert!(clock.assert_starved(at(1), LIMIT, SMALL_ASK, 0));
+    assert!(!clock.assert_starved(at(1), LIMIT, SMALL_ASK, 0));
     assert_eq!(read_state(&clock), (true, 0));
     clock.step(at(2));
     assert!(!clock.assert_starved(at(2), LIMIT, SMALL_ASK, 0));
@@ -101,17 +102,6 @@ fn an_assertion_ahead_of_a_running_clock_steps_it_there_and_counts_for_the_next_
     clock.step(window + 3);
     assert_eq!(read_state(&clock), (true, 4));
     assert_eq!(clock.pass_below(), LIMIT - LARGE_ASK);
-}
-
-#[test]
-fn an_assertion_starts_a_stopped_clock_at_level_0_once_and_the_next_step_reads_level_1() {
-    let clock = Clock::new();
-    assert_eq!(read_state(&clock), (false, 0));
-    assert!(clock.assert_starved(FIRST_WINDOW, LIMIT, SMALL_ASK, 0));
-    assert!(!clock.assert_starved(FIRST_WINDOW, LIMIT, LARGE_ASK, 0));
-    assert_eq!(read_state(&clock), (true, 0));
-    clock.step(FIRST_WINDOW + 1);
-    assert_eq!(read_state(&clock), (true, 1));
 }
 
 #[test]

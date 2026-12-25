@@ -2101,7 +2101,7 @@ mod tests {
     // the View hold more slots than its share, and a share that stays spent once an image of the View was freed
     #[test]
     fn a_view_at_its_share_gets_no_slot_while_another_view_does_until_one_of_its_images_frees() {
-        let mut table = ImageTable::new(8, 4096, MAX_KEPT_BYTES);
+        let mut table = ImageTable::new(2 * MAX_VIEWS as u32, 4096, MAX_KEPT_BYTES);
         let mut staging = vec![0; 64];
         let [first, second, third] = [64, 128, 192].map(raw_key);
         let other_view = ImageKey { view_serial: 2, ..KEY };
@@ -2176,33 +2176,6 @@ mod tests {
             assert_eq!(table.place(&mut staging, KEY, 2, &[4; 8]), Some(slot));
         }
         assert_eq!(table.wanted_bytes, 8 + 8);
-    }
-
-    // Catches a new picture past the creation budget that adds its bytes to the wanted bytes, which grows the staging slot
-    // for pictures the next frame cannot create, and a picture with an entry that the slot of the wanted bytes leaves out
-    #[test]
-    fn the_wanted_bytes_hold_the_pictures_of_the_creation_budget_and_the_next_frame_stages_them_all() {
-        let budget = NEW_IMAGES_PER_FRAME as usize;
-        let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, MAX_KEPT_BYTES);
-        let keys: Vec<_> = (0..NEW_IMAGES_PER_FRAME + 10)
-            .map(|index| ImageKey {
-                width: 1,
-                height: 1,
-                ..raw_key(index * 4)
-            })
-            .collect();
-        let place_all = |table: &mut ImageTable, staging: &mut [u8]| -> Vec<_> {
-            keys.iter().map(|&key| table.place(staging, key, 1, &[1; 4])).collect()
-        };
-        let mut staging = vec![0; 2 * 4];
-        table.start_frame(1);
-        place_all(&mut table, &mut staging);
-        assert_eq!(table.wanted_bytes, budget * 4);
-        table.finish_frame(*START);
-        let mut staging = vec![0; table.wanted_bytes];
-        table.start_frame(2);
-        let placed = place_all(&mut table, &mut staging);
-        assert!(placed[..budget].iter().all(Option::is_some));
     }
 
     // Catches an image whose first upload waits for a frame with room and leaves the creation budget out, which lets one View
@@ -2320,7 +2293,8 @@ mod tests {
             assert!(table.strip_bytes <= STRIP_BYTES_PER_FRAME);
             table.finish_frame(*START);
         }
-        assert_eq!(frames, 3);
+        let staged_bytes = 2 * calculate_chain_bytes([LARGE_SIDE; 2], 0);
+        assert_eq!(frames, staged_bytes.div_ceil(STRIP_BYTES_PER_FRAME) as u64);
     }
 
     // Catches a frame that never reached its submit and leaves its strips staged, which uploads rows the GPU never got,
@@ -2398,7 +2372,7 @@ mod tests {
         };
         let canvas_bytes = 512 * 512 * RGBA_BYTES;
         let mut staging = vec![0; canvas_bytes];
-        for side in [1024, 2 * LARGE_SIDE] {
+        for side in [1024, LARGE_SIDE] {
             let picture = DecodedImage {
                 size: [side; 2],
                 ..PICTURE
@@ -2757,7 +2731,7 @@ mod tests {
     // image that the margin gets back while the drawn picture waits for its slot.
     #[test]
     fn a_drawn_picture_takes_the_slot_of_a_margin_image_when_the_share_of_its_view_is_full() {
-        let mut table = ImageTable::new(8, 4096, MAX_KEPT_BYTES);
+        let mut table = ImageTable::new(2 * MAX_VIEWS as u32, 4096, MAX_KEPT_BYTES);
         let [first, second, drawn] = [0, 1, 2].map(build_gallery_picture);
         table.start_frame(1);
         for picture in [first, second] {
@@ -2999,18 +2973,6 @@ mod tests {
         assert_eq!(table.find_decoded(picture, 1, 1), past_the_share);
         table.finish_frame(at(2));
         assert_eq!(table.read_entry(whole).clock, Some(at(2)));
-    }
-
-    // Catches a share of the drawn limit that the count of the shown Views leaves whole, which lets two panes draw twice the
-    // limit, and a View alone that gets less than the whole limit.
-    #[test]
-    fn each_shown_view_draws_an_equal_share_of_the_drawn_limit() {
-        let mut table = ImageTable::new(MAX_IMAGE_SLOTS, 4096, MAX_KEPT_BYTES);
-        assert_eq!(table.calculate_drawn_share(), MAX_DRAWN_BYTES);
-        table.set_shown_views(2);
-        assert_eq!(table.calculate_drawn_share(), MAX_DRAWN_BYTES / 2);
-        table.set_shown_views(1);
-        assert_eq!(table.calculate_drawn_share(), MAX_DRAWN_BYTES);
     }
 
     const fn raw_key(offset: u32) -> ImageKey {

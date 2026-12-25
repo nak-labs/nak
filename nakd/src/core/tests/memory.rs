@@ -48,7 +48,13 @@ fn a_walk_of_every_state_finds_a_passing_request_a_bounded_peak_and_no_refused_h
     let mut whole_counter_stuck = 0;
     let mut refusals_without_floor = 0;
     for cap in 2..=28 {
-        for has_share in [false, true] {
+        // A cap up to the floor goes whole to one address, so its rows with a share repeat the rows without one
+        let shares = if cap <= UNIT_FLOOR {
+            &[false][..]
+        } else {
+            &[false, true]
+        };
+        for &has_share in shares {
             for has_paused_heads in [false, true] {
                 for first_bucket in [0, 1] {
                     let scaled = if has_share { cap / 4 } else { cap };
@@ -1234,10 +1240,12 @@ impl RequestWalk {
         let mut seen = vec![false; PHASE_CODES.pow(MODEL_REQUESTS as u32) * UNIT_BOUNDS.len()];
         seen[first.calculate_index_in_ip_order()] = true;
         let mut stack = vec![first];
+        let mut successors = Vec::new();
         while let Some(state) = stack.pop() {
             let counters = self.count(&state.phases);
             self.check(&state, &counters, &mut report);
-            for next in self.find_successors(&state, &counters, &mut report) {
+            self.find_successors(&state, &counters, &mut report, &mut successors);
+            for next in successors.drain(..) {
                 let index = next.calculate_index_in_ip_order();
                 if !seen[index] {
                     seen[index] = true;
@@ -1352,8 +1360,13 @@ impl RequestWalk {
         report.peak = report.peak.max(counters.used);
     }
 
-    fn find_successors(&self, state: &WalkState, counters: &ModelCounters, report: &mut WalkReport) -> Vec<WalkState> {
-        let mut next = Vec::new();
+    fn find_successors(
+        &self,
+        state: &WalkState,
+        counters: &ModelCounters,
+        report: &mut WalkReport,
+        next: &mut Vec<WalkState>,
+    ) {
         let mut moved = |index: usize, phase: Phase, bucket: u8| {
             let mut changed = *state;
             changed.phases[index] = phase;
@@ -1418,7 +1431,6 @@ impl RequestWalk {
                 Phase::Done => {}
             }
         }
-        next
     }
 
     fn count(&self, phases: &[Phase]) -> ModelCounters {

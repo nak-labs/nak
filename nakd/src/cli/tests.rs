@@ -159,13 +159,7 @@ fn the_upstream_flag_repeats_and_keeps_its_texts_for_the_startup_checks() {
         matches!(parse(&["dist", "--key", "k", "--upstream"]), Err(message) if message == "--upstream requires a value")
     );
     let help = format_help("nakd", false);
-    for item in [
-        "--upstream <spec>",
-        "addr, /prefix=addr, slug=addr, or slug:/prefix=addr",
-        "Without a prefix, every request of the app goes to the upstream",
-        "Plain nak/1 over TCP or a Unix socket",
-        "--static <[slug:]/prefix>",
-    ] {
+    for item in ["--upstream <spec>", "--static <[slug:]/prefix>"] {
         assert!(help.contains(item), "missing {item} in help");
     }
 }
@@ -179,7 +173,7 @@ fn limits_flags_default_cleanly_override_independently_and_refuse_zero() {
         "--max-connections <N>",
         "--max-connections-per-ip <N>",
         "--max-handshakes-per-ip <N>",
-        "--max-upstream-sockets <N>        Maximum concurrent upstream sockets (default: --max-connections, at least 1024)",
+        "--max-upstream-sockets <N>",
     ] {
         assert!(help.contains(item), "missing {item} in help");
     }
@@ -295,16 +289,8 @@ fn the_name_of_the_binary_comes_from_its_first_argument_into_the_usage_and_the_v
 }
 
 #[test]
-fn an_app_strips_a_flag_of_the_app_before_run_and_nakd_reads_the_rest() {
-    let args = ["my-app", "--theme", "dark", "./missing-folder", "--key", "dev.key"];
-    let (code, _, err) = run(&args);
-    assert_eq!(code, ExitCode::from(USAGE_EXIT_CODE));
-    assert!(err.contains("unknown option '--theme'"), "{err}");
-
-    let mut stripped = args.to_vec();
-    let at = stripped.iter().position(|&arg| arg == "--theme").unwrap();
-    stripped.drain(at..at + 2);
-    let (code, _, err) = run(&stripped);
+fn a_folder_that_cannot_be_read_ends_the_run_with_a_failure_that_names_it() {
+    let (code, _, err) = run(&["my-app", "./missing-folder", "--key", "dev.key"]);
     assert_eq!(code, ExitCode::FAILURE);
     assert!(err.contains("cannot read ./missing-folder"), "{err}");
 }

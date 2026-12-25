@@ -144,17 +144,6 @@ pub(crate) fn build_timed_redraw_image(output_flags: u32, redraw_at_us: u64) -> 
     sign_code(&assemble_timed_redraw(output_flags, redraw_at_us))
 }
 
-/// A timed redraw after a loop of `iterations`, for a render that is still out on a worker when the test looks.
-pub(crate) fn build_slow_timed_redraw_image(iterations: u32, redraw_at_us: u64) -> Vec<u8> {
-    sign_code(
-        &[
-            &assemble_counted_loop(iterations)[..],
-            &assemble_timed_redraw(0, redraw_at_us),
-        ]
-        .concat(),
-    )
-}
-
 pub(crate) fn build_panic_image() -> Vec<u8> {
     sign_code(&[UNIMP])
 }
@@ -748,17 +737,21 @@ pub(crate) fn build_filled_field_image(elements: &[UiElement], title: &str, fiel
 pub(super) fn run_program(code: &[u32], fuel: u32) -> GuestRun {
     let image = sign_code(code);
     let nak = verify_nak(&image).unwrap();
-    let interpreted = run_engine(&nak, fuel, Cpu::call);
+    let mut runner = EngineRunner::new(&nak);
+    let interpreted = runner.run(fuel, Cpu::call);
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         let native = NativeCode::new(&nak).unwrap();
-        let compare = |fuel, expected: &GuestRun| {
-            let actual = run_engine(&nak, fuel, |cpu, mem, a0, fuel| native.call(cpu, mem, a0, fuel));
-            assert_eq!(&actual, expected, "native code with fuel {fuel}");
-        };
-        compare(fuel, &interpreted);
+        let run_native =
+            |runner: &mut EngineRunner, fuel| runner.run(fuel, |cpu, mem, a0, fuel| native.call(cpu, mem, a0, fuel));
+        assert_eq!(
+            run_native(&mut runner, fuel),
+            interpreted,
+            "native code with fuel {fuel}"
+        );
         if let Some(fuel) = interpreted.result.ok().and_then(|executed| executed.checked_sub(1)) {
-            compare(fuel, &run_engine(&nak, fuel, Cpu::call));
+            let actual = run_native(&mut runner, fuel);
+            assert_eq!(actual, runner.run(fuel, Cpu::call), "native code with fuel {fuel}");
         }
     }
     interpreted

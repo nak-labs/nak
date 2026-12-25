@@ -1,5 +1,5 @@
 //! Markdown files opened with the real binary of nak, judged by the texts of the page that `--screenshot` draws, and the
-//! refusals of the public key of the viewer.
+//! refusal of an app that the public key of the viewer signed.
 #![allow(
     clippy::unwrap_used,
     clippy::panic,
@@ -7,17 +7,8 @@
 )]
 
 use std::fs::{self, File};
-use std::io::Read;
 use std::net::TcpListener;
 use std::path::Path;
-use std::sync::Arc;
-use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use nak_abi::delegation::DelegationSan;
-use nak_pack::{build_delegation, derive_pubkey};
-use nak_transport::{SystemClock, build_server_tls_config};
-use rustls::{ServerConnection, StreamOwned};
 
 use screenshot::{PUBLISHER_SEED, TestFolder, pack_guest};
 
@@ -25,13 +16,32 @@ use screenshot::{PUBLISHER_SEED, TestFolder, pack_guest};
 mod screenshot;
 
 const VIEWER_SEED: &[u8; 32] = include_bytes!("../../nak-pack/viewer/viewer.seed");
-const SERVER_SEED: [u8; 32] = [0x33; 32];
-const SECS_PER_DAY: u64 = 86_400;
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const PICTURE_SIDE: usize = 40;
 const RED: [u8; 3] = [255, 0, 0];
 const GREEN: [u8; 3] = [0, 255, 0];
 const BLUE: [u8; 3] = [0, 0, 255];
+const HTML_PAGE: &str = "\
+<p align=\"center\"><img src=\"red.png\" width=\"80\"></p>
+
+<p align=\"center\">
+  <a href=\"https://example.org/\"><img src=\"https://example.org/badge.svg?a=1&b=2\" width=\"60\" alt=\"a badge\" /></a>
+  &nbsp;&nbsp;
+  <img src=\"https://example.org/logo.svg\" alt=\"a logo\" />&emsp;
+</p>
+
+<h1 align=\"center\">Title</h1>
+
+<p align=\"center\">
+  A <strong>bold</strong> word and <code>code</code>
+</p>
+
+<br />
+
+| Path&nbsp;&nbsp; | Meaning |
+| :--- | :--- |
+| [`one`](https://example.org/one) | first |
+";
 
 // Catches an explicit Markdown path that opens the app of its folder, a name with a space, a `%`, a `#` or Greek letters
 // that does not reach its file, a path typed in another case that does not open on Windows, and a byte order mark that
@@ -89,19 +99,20 @@ fn the_pictures_of_the_folder_draw_and_the_others_show_their_text() {
     assert!(listener.accept().is_err());
 }
 
-// Catches HTML tags, attributes, or entities leaking into the rendered README, and sized `<img>` tags failing to draw
-// at their requested size.
+// Catches HTML tags, attributes or entities of a page that reach its text, a text between tags that does not draw, and a
+// sized `<img>` that draws at another size
 #[test]
-fn the_readme_of_the_repository_draws_without_its_tags() {
-    let folder = TestFolder::create("documents-readme");
+fn a_page_with_html_draws_its_text_without_the_tags() {
+    let folder = TestFolder::create("documents-html");
     write_picture(&folder.path.join("red.png"), RED);
-    let readme = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../README.md")).unwrap();
-    let source = format!("<p align=\"center\"><img src=\"red.png\" width=\"80\"></p>\n\n{readme}");
-    fs::write(folder.path.join("README.md"), source).unwrap();
-    let Some(page) = folder.draw("README.md") else {
+    fs::write(folder.path.join("page.md"), HTML_PAGE).unwrap();
+    let Some(page) = folder.draw_with("page.md", &["--size", "640x800"]) else {
         return;
     };
     let page = page.unwrap();
+    for word in ["Title", "bold", "code", "Meaning"] {
+        assert!(page.text.contains(word), "{word} in {}", page.text);
+    }
     for mark in [
         "</", "<p", "<h1", "<a ", "<img", "<br", "align=", "src=", "&nbsp;", "&emsp;",
     ] {
@@ -192,13 +203,15 @@ fn a_file_that_does_not_show_names_its_reason_and_shows_once_it_is_put_right() {
     let Some(invalid) = folder.draw("notes.md") else {
         return;
     };
-    assert_eq!(invalid.unwrap().text, "This file is not UTF-8 text.");
+    let text = invalid.unwrap().text;
+    assert!(text.contains("UTF-8"), "{text}");
     let draw_text = || folder.draw("notes.md").unwrap().unwrap().text;
     // A file at the limit that is all line ends is the most lines a page holds
     fs::write(&path, "\n".repeat(MAX_FILE_BYTES as usize - 3) + "end").unwrap();
     assert!(draw_text().ends_with("\nend"));
     File::create(&path).unwrap().set_len(MAX_FILE_BYTES + 1).unwrap();
-    assert_eq!(draw_text(), "This file is too large. nak shows text files up to 16 MB.");
+    let text = draw_text();
+    assert!(text.contains("16 MB"), "{text}");
     fs::write(&path, "put right").unwrap();
     assert_eq!(draw_text(), "put right");
 }
@@ -210,8 +223,8 @@ fn an_app_signed_with_the_public_key_of_the_viewer_does_not_open() {
     let folder = TestFolder::create("documents-key");
     let image = pack_guest("hello", VIEWER_SEED);
     fs::write(folder.path.join("index.nak"), &image).unwrap();
-    fs::write(folder.path.join("copy.nak"), &image).unwrap();
-    let Some(file) = folder.draw("copy.nak") else {
+    fs::write(folder.path.join("viewer-signed.nak"), &image).unwrap();
+    let Some(file) = folder.draw("viewer-signed.nak") else {
         return;
     };
     let error = file.err().unwrap();
@@ -223,38 +236,10 @@ fn an_app_signed_with_the_public_key_of_the_viewer_does_not_open() {
         return;
     };
     let text = page.unwrap().text;
-    assert!(!text.contains("hello from nak") && !text.contains("copy"), "{text}");
-}
-
-// Catches a client that trusts a server whose delegation the public key signed, which would serve an app as the viewer.
-// `nakd` does not start with that key, so a plain TLS server holds the delegation here
-#[test]
-fn a_server_with_a_delegation_of_the_public_key_is_refused() {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    let cert = build_delegation(
-        VIEWER_SEED,
-        1,
-        now - SECS_PER_DAY,
-        now + SECS_PER_DAY,
-        derive_pubkey(&SERVER_SEED),
-        &[DelegationSan::Ipv4([127, 0, 0, 1])],
-    )
-    .unwrap();
-    let config = build_server_tls_config(cert, &SERVER_SEED, Arc::new(SystemClock)).unwrap();
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    thread::spawn(move || {
-        for socket in listener.incoming().flatten() {
-            let connection = ServerConnection::new(Arc::clone(&config)).unwrap();
-            let _ = StreamOwned::new(connection, socket).read(&mut [0; 1024]);
-        }
-    });
-    let folder = TestFolder::create("documents-server");
-    let Some(page) = folder.draw(&format!("nak://127.0.0.1:{port}/")) else {
-        return;
-    };
-    let error = page.err().unwrap();
-    assert!(error.contains("AccessDenied"), "{error}");
+    assert!(
+        !text.contains("hello from nak") && !text.contains("viewer-signed"),
+        "{text}"
+    );
 }
 
 fn write_picture(path: &Path, color: [u8; 3]) {

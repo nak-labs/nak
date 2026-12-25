@@ -128,6 +128,7 @@ fn each_exif_orientation_turns_a_jpeg_and_a_png_and_5_to_8_swap_their_sides() {
             let header = parse_header(&file).unwrap();
             assert_eq!(header.orientation, if orientation == 9 { 1 } else { orientation });
             assert_eq!(header.oriented_size(), shown);
+            assert_eq!(header.to_size_word(), build_size_word(shown));
         }
     }
     let mut long_type = build_tiff(6, true);
@@ -795,40 +796,40 @@ fn each_level_halves_its_sides_weighs_an_odd_edge_one_two_one_and_keeps_every_co
     assert_eq!(second.bytes, whole.bytes[calculate_level_bytes(PATTERN_SIZE)..]);
 }
 
-// Catches a decoder that panics out of the guard or reads past its slice on a body of any form cut short or changed, and
-// a body that fails as anything but a broken picture.
+// Catches a decoder that panics on a file of any form cut short or changed, which the guard hides behind a broken
+// picture, and levels of another length than their chain.
 #[test]
-fn every_truncation_and_three_changes_of_each_byte_decode_inside_the_guard() {
-    let mut outcomes = [0; 3];
-    let mut count = |input: &[u8]| {
-        let Ok(header) = parse_header(input) else {
+fn every_truncation_and_three_changes_of_each_byte_decode_without_a_panic() {
+    let mut has_broken_body = false;
+    let mut decode = |input: &[u8]| {
+        let header = parse_header(input);
+        assert!(!matches!(header, Err(BrokenImage::Panic(_))), "{header:?}");
+        let Ok(header) = header else {
             return;
         };
-        let outcome = match decode_levels(input, header, 0) {
-            Ok(levels) => {
-                assert_eq!(levels.bytes.len(), calculate_chain_bytes(header.oriented_size(), 0));
-                0
+        match decode_levels(input, header, 0) {
+            Ok(levels) => assert_eq!(levels.bytes.len(), calculate_chain_bytes(header.oriented_size(), 0)),
+            Err(broken) => {
+                assert!(!matches!(broken, BrokenImage::Panic(_)), "{broken:?}");
+                has_broken_body = true;
             }
-            Err(BrokenImage::Panic(_)) => 2,
-            Err(_) => 1,
-        };
-        outcomes[outcome] += 1;
+        }
     };
     let forms = build_forms();
     let files = (forms.iter().map(|form| form.file.as_slice())).chain([PROGRESSIVE_JPEG]);
     for file in files {
         for len in 0..file.len() {
-            count(&file[..len]);
+            decode(&file[..len]);
         }
         for at in 0..file.len() {
             for flip in [0x01, 0x80, 0xFF] {
                 let mut changed = file.to_vec();
                 changed[at] ^= flip;
-                count(&changed);
+                decode(&changed);
             }
         }
     }
-    assert!(outcomes[1] > 0);
+    assert!(has_broken_body);
 }
 
 // Catches room made by dropping every copy a frame left out, which throws out the copies of pictures that return a frame

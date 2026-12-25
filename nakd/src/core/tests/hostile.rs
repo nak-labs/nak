@@ -150,7 +150,7 @@ fn unread_128_stream_request_stall_stays_within_the_stream_windows_while_honest_
 
 #[test]
 fn catalog_responses_count_only_their_packet_records_while_static_chunks_count_in_flight_and_release_on_ack() {
-    let mut harness = Harness::new();
+    let mut harness = Harness::with_large_image(ServerLimits::default());
     harness.dir.write("chunk.bin", &vec![0x77u8; STATIC_CHUNK_BYTES]);
     let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
 
@@ -2267,7 +2267,7 @@ fn per_ip_table_sweeps_idle_slash56_entries_at_capacity_and_housekeeping() {
 
 #[test]
 fn endpoint_reply_queue_caps_at_512_and_alternates_fairly_with_ready_connections() {
-    let mut harness = Harness::new();
+    let mut harness = Harness::with_large_image(ServerLimits::default());
     let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     let mut live = harness.connect_quic_at(config.clone(), ipv4_client(210, 59_000));
 
@@ -3203,7 +3203,7 @@ fn an_early_burst_without_a_client_finished_buffers_the_minimum_send_window() {
 fn a_quic_peer_that_stops_acknowledging_holds_twice_its_congestion_window_up_to_the_send_window_of_the_server() {
     let mib = 1 << 20;
     for (memory, is_capped) in [(ServerLimits::default().max_memory_bytes, false), (6 * mib, true)] {
-        let mut harness = Harness::with_limits(build_limits_for_cap(memory));
+        let mut harness = Harness::with_large_image(build_limits_for_cap(memory));
         let max = harness.core.shared().max_send_window();
         let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
         let mut client = harness.connect_quic(config);
@@ -3239,14 +3239,14 @@ fn a_quic_peer_that_stops_acknowledging_holds_twice_its_congestion_window_up_to_
 fn a_peer_that_stops_acknowledging_catalog_replies_past_2_mib_is_charged_their_packet_records_until_it_acknowledges_the_resets()
  {
     for raises_with_stop in [false, true] {
-        let mut harness = Harness::new();
+        let mut harness = Harness::with_large_image(ServerLimits::default());
         let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
         let mut client = harness.connect_quic(config);
         let handle = find_quic_handle(&harness, client.addr);
         grow_congestion_window(&mut harness, &mut client, 4 * MIN_SERVER_SEND_WINDOW);
         assert_eq!(harness.core.shared().memory_used(), 0);
         let cwnd = read_congestion_window(&harness, handle) as usize;
-        let records = (cwnd - MIN_SERVER_SEND_WINDOW as usize) / 1200 * 208;
+        let records = (cwnd - MIN_SERVER_SEND_WINDOW as usize) / SENT_PACKET_PAYLOAD_BYTES * SENT_PACKET_RECORD_BYTES;
 
         let step = if raises_with_stop {
             MAX_STREAM_CHUNK_BYTES as usize
@@ -3305,7 +3305,7 @@ fn a_peer_that_stops_acknowledging_catalog_replies_past_2_mib_is_charged_their_p
 // replies of the peer grow past `MIN_SERVER_SEND_WINDOW` with the memory gates of its address closed
 #[test]
 fn a_connection_whose_address_is_over_its_share_keeps_its_send_window_at_the_floor() {
-    let mut harness = Harness::new();
+    let mut harness = Harness::with_large_image(ServerLimits::default());
     let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     let mut client = harness.connect_quic(config);
     let handle = find_quic_handle(&harness, client.addr);

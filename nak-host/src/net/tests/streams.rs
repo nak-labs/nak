@@ -1,6 +1,6 @@
 use std::sync::{Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 
@@ -9,9 +9,7 @@ use nak_abi::wire::{CONTENT_BYTES, CONTENT_UTF8, WIRE_OP_STREAM};
 use nakd::{Router, SendError, ServerLimits};
 
 use super::*;
-use crate::net::test_support::LOAD_WAIT;
 
-const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const SENT_BYTES: usize = 300 * 1024;
 const PIECE_BYTES: usize = 64 * 1024;
 const FLOOD_BYTES: usize = 4 * 1024 * 1024;
@@ -40,7 +38,7 @@ fn a_stream_hands_on_only_what_each_read_asks_on_each_transport() {
     for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
         let (net, loads) = connect_client(transports);
         let read_all = |path: &str, open_len: u32, read_len: u32| {
-            net.call(&remote, None, build_open(path, open_len), 1);
+            net.call(&remote, None, build_call(WIRE_OP_STREAM, path, open_len), 1);
             let mut chunks = Vec::new();
             loop {
                 let NetEventKind::Call(result) = wait_for_event(&loads).1 else {
@@ -107,7 +105,7 @@ fn a_stream_of_4_mib_arrives_whole_through_its_window_on_each_transport() {
                         has_told = true;
                         let _ = told.send(true);
                     }
-                    Err(SendError::Full(_) | SendError::Busy(_)) => thread::yield_now(),
+                    Err(SendError::Full(_) | SendError::Busy(_)) => thread::sleep(Duration::from_millis(1)),
                     Err(_) => {
                         let _ = told.send(false);
                         return;
@@ -121,7 +119,7 @@ fn a_stream_of_4_mib_arrives_whole_through_its_window_on_each_transport() {
     let remote = server.parse_link("/");
     for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
         let (net, loads) = connect_client(transports);
-        net.call(&remote, None, build_open("/flood", 1000), 1);
+        net.call(&remote, None, build_call(WIRE_OP_STREAM, "/flood", 1000), 1);
         let mut read = 0;
         let mut has_more = true;
         let mut is_first = true;
@@ -141,23 +139,5 @@ fn a_stream_of_4_mib_arrives_whole_through_its_window_on_each_transport() {
             }
         }
         assert_eq!(read, FLOOD_BYTES);
-    }
-}
-
-fn build_open(path: &str, recv_len: u32) -> CallRequest {
-    CallRequest {
-        wire_op: WIRE_OP_STREAM,
-        flags: 0,
-        instance: 1,
-        slug: String::new(),
-        path: Bytes::copy_from_slice(path.as_bytes()),
-        meta: Vec::new(),
-        body: Bytes::new(),
-        content_type: 0,
-        recv_len,
-        timeout: OPEN_TIMEOUT,
-        deadline: Instant::now() + OPEN_TIMEOUT,
-        takes_digest: false,
-        renews_deadline: false,
     }
 }

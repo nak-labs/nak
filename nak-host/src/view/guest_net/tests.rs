@@ -14,7 +14,8 @@ use nak_pack::asset_index::{AssetEntry, encode_asset_index};
 
 const MB: u32 = 1024 * 1024;
 const PATH: &[u8] = b"/a";
-const LOAD_TICKET: u64 = 77;
+// The counter that every test of the process draws its tickets from does not reach it
+const LOAD_TICKET: u64 = u64::MAX;
 const INDEXED_BYTES: [u8; 10] = [7; 10];
 
 // Catches a path the network thread would send with whitespace, a dot segment, an empty segment or bytes that are not
@@ -1229,19 +1230,17 @@ fn a_picture_of_the_index_asks_for_the_length_of_its_entry_and_a_digest() {
     );
 }
 
+// Catches a log that grows past its cap, and a new row that keeps the path of the row it takes its string from
 #[test]
-fn a_full_log_writes_the_path_of_a_new_call_into_the_string_of_the_row_that_leaves() {
+fn a_call_past_the_cap_of_the_log_drops_its_oldest_row() {
     let mut log = RequestLog::default();
     for index in 0..LOGGED_REQUESTS {
-        log.push(OP_QUERY, &format!("/rows/{index:04}"));
+        log.push(OP_QUERY, &format!("/rows/{index}"));
     }
-    let oldest = log.rows()[0].path.capacity();
     log.push(OP_QUERY, "/new");
     let rows = log.rows();
     assert_eq!((rows.len(), log.older_count()), (LOGGED_REQUESTS, 1));
-    let newest = rows.back().expect("the log holds rows");
-    assert_eq!(newest.path, "/new");
-    assert_eq!(newest.path.capacity(), oldest);
+    assert_eq!([&rows[0].path, &rows[LOGGED_REQUESTS - 1].path], ["/rows/1", "/new"]);
 }
 
 fn submit(net: &mut GuestNet, sqe: Sqe, path: &[u8], meta: &[u8], body: Vec<u8>) -> Result<(), RequestError> {

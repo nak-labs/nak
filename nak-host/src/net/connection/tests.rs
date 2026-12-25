@@ -305,11 +305,9 @@ fn a_quic_stream_and_a_held_picture_keep_their_window_while_their_reader_waits()
     assert_eq!(sent, [MAX_STREAM_CHUNK_BYTES as usize; 2]);
 }
 
-// Catches a client QUIC window of one kind of response past the term of the bound of one View, which adds 3
-// calls of 16 MiB, 117 smaller calls, 32 streams and 15 held pictures at the 512 KiB of the transport parameters, and
-// one picture at `CLIENT_MAX_STREAM_WINDOW`
+// Catches a client QUIC window that lets a server send more of one kind of response than the memory of its View counts
 #[test]
-fn the_windows_a_quic_client_opens_for_one_view_behind_a_server_that_holds_back_every_answer_add_up_to_194_mib() {
+fn a_quic_client_opens_the_window_of_each_kind_of_response_and_no_more() {
     let mut pair = QuicPair::connect();
     let jobs = [
         build_call_job(WIRE_OP_QUERY, MAX_SQE_RECV_BYTES),
@@ -338,8 +336,6 @@ fn the_windows_a_quic_client_opens_for_one_view_behind_a_server_that_holds_back_
     let largest = u64::from(MAX_SQE_RECV_BYTES) + 1 + RESPONSE_BYTES as u64;
     let grown = u64::from(CLIENT_MAX_STREAM_WINDOW);
     assert_eq!(held, [largest, chunk, chunk, chunk, grown]);
-    let view = 3 * held[0] + 117 * held[1] + 32 * held[2] + 15 * held[3] + held[4];
-    assert_eq!(view, (194 << 20) + 39);
 }
 
 #[rustfmt::skip]

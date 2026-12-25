@@ -10,6 +10,7 @@ use nakd::{Reply, Router, ServerLimits};
 
 use super::*;
 use crate::net::RouteClaim;
+use crate::net::test_support::LOAD_WAIT;
 use crate::sandbox::test_support::add_prefetch_record;
 
 const CLAIM_TIMEOUT: Duration = Duration::from_secs(10);
@@ -57,7 +58,7 @@ fn a_reply_of_1_mib_to_a_guest_that_reserves_2_mib_arrives_in_one_run_of_the_han
             flags: 0,
             recv_len: 2 << 20,
             timeout: CLAIM_TIMEOUT,
-            deadline: Instant::now() + CLAIM_TIMEOUT,
+            deadline: Instant::now() + LOAD_WAIT,
         };
         net.claim_route(ticket, claim);
         let result = wait_for_call(&loads, ticket);

@@ -23,9 +23,11 @@ use nak_sdk::{
 
 use arena::{ARENA, ARENA_BYTES};
 use menu::{MENU_BAR, MENU_BUTTON, MENU_ID, MENU_LIST, MENU_PATH, Menu};
+use messages::{CANNOT_OPEN, NO_PAGES, TOO_LARGE_TO_FORMAT};
 
 mod arena;
 mod menu;
+mod messages;
 mod weights;
 
 const MAX_FILE_BYTES: u32 = 16 * MIB;
@@ -243,12 +245,12 @@ impl Viewer {
             }
             (None, Some(source)) => {
                 if is_document {
-                    show_message(ui, "This page is too large to format, so it is shown as plain text.");
+                    show_message(ui, TOO_LARGE_TO_FORMAT);
                 }
                 show_plain_text(ui, source);
             }
             _ if self.file.data().is_some() => show_message(ui, "This file is not UTF-8 text."),
-            _ if self.request.as_str() == ROOT && self.is_missing() => show_message(ui, "This folder has no pages."),
+            _ if self.request.as_str() == ROOT && self.is_missing() => show_message(ui, NO_PAGES),
             _ => show_error(ui, self.file.error()),
         });
     }
@@ -349,7 +351,7 @@ fn is_markdown_path(path: &str) -> bool {
 fn show_error(ui: &mut Ui, error: Option<NetError>) {
     match error {
         Some(NetError::Transport(TransportError::NotFound)) => {
-            show_message(ui, "This file does not exist, or nak cannot open it.");
+            show_message(ui, CANNOT_OPEN);
         }
         Some(NetError::Transport(TransportError::Oversized)) => {
             show_message(ui, "This file is too large. nak shows text files up to 16 MB.");

@@ -62,12 +62,11 @@ fn collect_with_text(solver: &LayoutSolver, text: &str) -> Vec<usize> {
         .collect()
 }
 
-fn find_child_with_text(solver: &LayoutSolver, parent: usize, text: &str) -> usize {
-    let elements = solver.elements();
-    collect_with_text(solver, text)
+fn find_text_inside(solver: &LayoutSolver, control: usize, text: &str) -> usize {
+    collect_subtree(solver, control)
         .into_iter()
-        .find(|&index| elements[index].parent_index as usize == parent)
-        .unwrap_or_else(|| panic!("element {parent} holds a child with the text {text:?}"))
+        .find(|&index| solver.element_text(index) == text)
+        .unwrap_or_else(|| panic!("element {control} shows the text {text:?}"))
 }
 
 fn has_flag(solver: &LayoutSolver, index: usize, flag: u16) -> bool {
@@ -80,7 +79,7 @@ fn assert_switch_rows(solver: &LayoutSolver, role: u8) {
     for ((row, id), on) in rows.into_iter().zip(CONTROL_IDS).zip(CONTROL_STATES) {
         assert_eq!(solver.elements()[row].id, id);
         assert_eq!(has_flag(solver, row, A11Y_TOGGLED), on, "row {row}");
-        find_child_with_text(solver, row, LABEL);
+        find_text_inside(solver, row, LABEL);
         assert_every_part_answers_with(solver, row, id);
     }
 }
@@ -242,7 +241,7 @@ fn a_button_with_state_takes_the_pointer_while_ready_and_answers_disabled_while_
         assert_eq!(solver.elements()[button].id, id);
         assert_eq!(has_flag(&solver, button, A11Y_BUSY), state == ButtonState::Busy);
         if !is_ready {
-            find_child_with_text(&solver, button, SAVE_LABEL);
+            find_text_inside(&solver, button, SAVE_LABEL);
         }
         assert_every_part_answers_with(&solver, button, id);
     }
@@ -262,7 +261,7 @@ fn a_disclosure_header_takes_the_pointer_on_its_chevron_and_its_label_and_its_bo
     for ((header, id), expanded) in headers.into_iter().zip(CONTROL_IDS).zip(CONTROL_STATES) {
         assert_eq!(solver.elements()[header].id, id);
         assert_eq!(has_flag(&solver, header, A11Y_EXPANDED), expanded, "header {header}");
-        find_child_with_text(&solver, header, LABEL);
+        find_text_inside(&solver, header, LABEL);
         assert_every_part_answers_with(&solver, header, id);
     }
     let bodies = collect_with_text(&solver, BODY);
@@ -285,10 +284,8 @@ fn a_banner_of_each_tone_takes_the_pointer_and_its_action_button_keeps_its_id() 
     });
     let banners = collect_with_role(&solver, ROLE_BANNER);
     assert_eq!(banners.len(), tones.len());
-    for (index, (banner, tone)) in banners.into_iter().zip(tones).enumerate() {
-        let message = find_child_with_text(&solver, banner, LABEL);
-        let has_icon = matches!(tone, Tone::Warning | Tone::Danger);
-        assert_eq!(message == banner + 2, has_icon, "banner {index}");
+    for (index, banner) in banners.into_iter().enumerate() {
+        let message = find_text_inside(&solver, banner, LABEL);
         let [pointer_x, pointer_y] = calculate_center(&solver, message);
         assert_eq!(
             solver.find_hot_index(pointer_x, pointer_y),
@@ -323,17 +320,14 @@ fn a_select_opens_its_options_in_the_top_layer_and_a_disabled_select_stays_close
             "select {trigger}"
         );
         let elements = solver.elements();
-        let shows_choice = collect_with_text(&solver, OPTIONS[1]).into_iter().any(|index| {
-            let parent = elements[index].parent_index as usize;
-            elements[parent].parent_index as usize == trigger && (elements[index].text_color & 0xFF) != 0
+        let shows_choice = collect_subtree(&solver, trigger).into_iter().any(|index| {
+            let UiElement { role, text_color, .. } = elements[index];
+            solver.element_text(index) == OPTIONS[1] && role != ROLE_OPTION && (text_color & 0xFF) != 0
         });
         assert!(shows_choice, "select {trigger} shows its choice");
-        let parts: Vec<usize> = (0..elements.len())
-            .filter(|&index| {
-                elements[index].parent_index as usize == trigger && !is_top_layer(elements[index].layout_flags)
-            })
-            .collect();
-        assert_eq!(parts.len(), 2, "the label and the chevron of select {trigger}");
+        let parts = (0..elements.len()).filter(|&index| {
+            elements[index].parent_index as usize == trigger && !is_top_layer(elements[index].layout_flags)
+        });
         for index in iter::once(trigger).chain(parts) {
             assert_eq!(
                 find_hot_id_at_center(&solver, index),
@@ -418,7 +412,7 @@ fn a_modal_backdrop_takes_the_pointer_outside_its_panel_and_the_panel_and_its_bu
     assert_eq!(elements[panel].parent_index as usize, backdrop);
     assert_eq!(elements[panel].role, ROLE_DIALOG);
     assert!(has_flag(&solver, panel, A11Y_MODAL));
-    let title = find_child_with_text(&solver, panel, LABEL);
+    let title = find_text_inside(&solver, panel, LABEL);
     let backdrop_rect = solver.node_rect(backdrop);
     assert_eq!([backdrop_rect.w, backdrop_rect.h], [VIEW_W, VIEW_H]);
     let hot_ids = [page_button, title, close].map(|index| find_hot_id_at_center(&solver, index));

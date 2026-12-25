@@ -5,10 +5,9 @@ use nak_abi::element::A11Y_SELECTED;
 use nak_pack::one_file::read_nak_file;
 
 use super::documents::{wait_for_text, wait_until};
+use super::pages::messages::CANNOT_OPEN;
 use super::*;
-
-const PACK_NAME: &str = if cfg!(windows) { "nak-pack.exe" } else { "nak-pack" };
-const MISSING: &str = "This file does not exist, or nak cannot open it.";
+use crate::pipeline::find_nak_pack;
 
 #[test]
 fn a_site_holds_exactly_the_files_that_the_links_of_its_pages_open_in_the_viewer() {
@@ -68,10 +67,10 @@ fn a_site_holds_exactly_the_files_that_the_links_of_its_pages_open_in_the_viewer
         let target = target.map(|target| target.unwrap().to_owned());
         let is_open = target.is_some_and(|target| {
             shell.follow_link_target(0, Ok(target), LinkOpening::Here, 1280, 800);
-            let is_settled = |text: &str| ["a page", "another page", "the file of a name", MISSING].contains(&text);
+            let is_settled = |text: &str| ["a page", "another page", "the file of a name", CANNOT_OPEN].contains(&text);
             wait_until(&mut shell, &mut FrameBuffers::new(), 0, link, is_settled);
             let route = read_route(&shell);
-            let is_open = !has_text(&shell, MISSING);
+            let is_open = !has_text(&shell, CANNOT_OPEN);
             assert!(!has_text(&shell, "another page"), "{link}");
             assert_eq!(has_text(&shell, "the file of a name"), link == "[3](both)");
             assert!(
@@ -226,18 +225,10 @@ fn a_home_or_a_page_found_under_another_name_opens_once_with_its_row_marked() {
 
 /// Packs `input` with the real `nak-pack` binary beside it and returns the output path and stdout.
 pub(super) fn pack_site(dir: &TempDir, input: &Path) -> (PathBuf, String) {
-    let target = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/site-e2e");
-    let built = Command::new(env!("CARGO"))
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args(["build", "--offline", "-p", "nak-pack", "--target-dir", target])
-        .env("CARGO_PROFILE_DEV_DEBUG", "0")
-        .output()
-        .unwrap();
-    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
     let key = dir.path.join("publisher.key");
     fs::write(&key, TEST_KEY).unwrap();
     let out = dir.path.join("site.nak");
-    let packed = Command::new(Path::new(target).join("debug").join(PACK_NAME))
+    let packed = Command::new(find_nak_pack())
         .arg("pack")
         .arg(input)
         .args([
@@ -278,11 +269,6 @@ fn assert_marked_rows(shell: &Shell, rows: &[u32]) {
     let marked = (elements.iter()).filter(|element| element.a11y_flags & A11Y_SELECTED != 0);
     let wanted = rows.iter().map(|&row| item_id("/menu", row));
     assert!(marked.map(|element| element.id).eq(wanted), "rows {rows:?}");
-}
-
-fn has_text(shell: &Shell, text: &str) -> bool {
-    let solver = shell.view(0).solver();
-    (0..solver.elements().len()).any(|index| solver.element_text(index) == text)
 }
 
 fn has_link(shell: &Shell, target: &str) -> bool {

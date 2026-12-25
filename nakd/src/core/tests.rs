@@ -51,6 +51,7 @@ const MUX_BLOCKED: LinkState = LinkState::Blocked(MUX_READ);
 const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50_000);
 const SERVER_NAME: &str = "127.0.0.1";
 const LARGE_IMAGE_CODE_BYTES: usize = 1100 * 1024;
+const SMALL_IMAGE_CODE_BYTES: usize = 64;
 const FLIGHT1_RESPONSE_BYTES: usize = size_of::<Flight1ResponseHeader>();
 const INITIAL_MTU: u16 = 1200;
 
@@ -413,7 +414,7 @@ fn app_open_counts_one_request_and_image_bytes_on_both_transports() {
 
 #[test]
 fn an_idle_tcp_peer_with_unread_response_bytes_goes_at_its_idle_expiry() {
-    let mut harness = Harness::new();
+    let mut harness = Harness::with_large_image(ServerLimits::default());
     let mut client = harness.connect_tcp();
     client
         .link
@@ -518,7 +519,7 @@ fn a_stop_before_the_request_is_complete_leaves_the_exchange_without_a_response(
 
 #[test]
 fn a_tcp_client_that_does_not_read_holds_the_server_to_two_chunks_of_its_response() {
-    let mut harness = Harness::new();
+    let mut harness = Harness::with_large_image(ServerLimits::default());
     let mut client = harness.connect_tcp();
     let stream = client
         .link
@@ -539,7 +540,7 @@ fn the_server_stops_an_unread_body_and_resets_a_response_its_client_stopped() {
     let body_start = [query.clone(), b"abc".to_vec()].concat();
     let open_large = build_open(b"/large", 0);
 
-    let mut harness = Harness::new();
+    let mut harness = Harness::with_large_image(ServerLimits::default());
     let mut client =
         harness.connect_quic(build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap());
     client.write(&body_start, false);
@@ -620,7 +621,7 @@ fn the_server_stops_an_unread_body_and_resets_a_response_its_client_stopped() {
 
 #[test]
 fn concurrent_large_quic_responses_drain_past_the_connection_send_window() {
-    let mut harness = Harness::new();
+    let mut harness = Harness::with_large_image(ServerLimits::default());
     let config = build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     let mut client = harness.connect_quic(config);
     let request = build_open(b"/large", 0);
@@ -660,7 +661,7 @@ fn a_request_ended_before_its_declared_body_length_closes_the_connection() {
 
 #[test]
 fn ready_quic_rotates_active_transmitters_one_batch_each_and_omits_idle_connections() {
-    let mut harness = Harness::new();
+    let mut harness = Harness::with_large_image(ServerLimits::default());
     let addr = |port| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let config = || build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     let idle = harness.connect_quic_at(config(), addr(50_001));
@@ -844,7 +845,7 @@ fn ordered_timers_report_the_earliest_deadline_and_wake_only_expired_connections
 
 #[test]
 fn handle_timeout_floors_untransmitted_pto_deadlines_and_skips_reused_quic_handles() {
-    let mut harness = Harness::new();
+    let mut harness = Harness::with_large_image(ServerLimits::default());
     let addr = |port| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let config = || build_client_quic_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
     let mut first = harness.connect_quic_at(config(), addr(50_010));
@@ -897,7 +898,7 @@ fn handle_timeout_floors_untransmitted_pto_deadlines_and_skips_reused_quic_handl
 
 #[test]
 fn large_tcp_writes_yield_at_write_budget_and_requeue_until_drained() {
-    let mut harness = Harness::new();
+    let mut harness = Harness::with_large_image(ServerLimits::default());
     let mut client = harness.connect_tcp();
     let stream = client
         .link
@@ -1179,10 +1180,36 @@ enum Reply {
     Closed,
 }
 
+/// The folder that a harness serves with the folder of its key. Harnesses that do not write into it can share one.
+#[derive(Clone)]
+struct ServedFolder {
+    dir: Arc<TempDir>,
+    keys: Arc<TempDir>,
+    index: Vec<u8>,
+}
+
+impl ServedFolder {
+    fn create(large_code_len: usize) -> Self {
+        let dir = TempDir::create("core");
+        let index = build_image_with_symbols(&PUBLISHER_KEY, None, SYMBOL_TABLE);
+        dir.write("index.nak", &index);
+        dir.write("index.sym", SYMBOL_TABLE.as_bytes());
+        dir.write("hello.nak", &build_image(&PUBLISHER_KEY, Some("hello")));
+        dir.write("large.nak", &build_large_image(&PUBLISHER_KEY, large_code_len));
+        let keys = TempDir::create("core-keys");
+        keys.write("publisher.key", &PUBLISHER_KEY);
+        Self {
+            dir: Arc::new(dir),
+            keys: Arc::new(keys),
+            index,
+        }
+    }
+}
+
 #[rustfmt::skip]
 struct Harness {
-    dir          : TempDir,
-    _keys        : TempDir,
+    dir          : Arc<TempDir>,
+    _keys        : Arc<TempDir>,
     configs      : ServerConfigs,
     static_files : Arc<StaticFiles>,
     core         : ServerCore,
@@ -1219,38 +1246,37 @@ impl Harness {
 
     /// A harness whose server sizes its limits for `io_workers` threads, so a row can step a second core of any index.
     fn with_workers(limits: ServerLimits, router: Router, upstreams: &[&str], io_workers: usize) -> Self {
-        Self::with_specs(limits, router, upstreams, &[], io_workers)
+        let folder = ServedFolder::create(SMALL_IMAGE_CODE_BYTES);
+        Self::over_folder(&folder, limits, router, upstreams, &[], io_workers)
+    }
+
+    /// A harness whose `/large` answers past every window and budget of one response. The image takes long to sign
+    /// and to verify, so the other harnesses serve a small one there.
+    fn with_large_image(limits: ServerLimits) -> Self {
+        let folder = ServedFolder::create(LARGE_IMAGE_CODE_BYTES);
+        Self::over_folder(&folder, limits, Router::new(), &[], &[], TEST_IO_WORKERS)
     }
 
     fn with_statics(upstreams: &[&str], statics: &[&str]) -> Self {
-        Self::with_specs(
-            ServerLimits::default(),
-            Router::new(),
-            upstreams,
-            statics,
-            TEST_IO_WORKERS,
-        )
+        let folder = ServedFolder::create(SMALL_IMAGE_CODE_BYTES);
+        let limits = ServerLimits::default();
+        Self::over_folder(&folder, limits, Router::new(), upstreams, statics, TEST_IO_WORKERS)
     }
 
-    fn with_specs(
+    fn over_folder(
+        folder: &ServedFolder,
         limits: ServerLimits,
         router: Router,
         upstreams: &[&str],
         statics: &[&str],
         io_workers: usize,
     ) -> Self {
-        let dir = TempDir::create("core");
-        let index = build_image_with_symbols(&PUBLISHER_KEY, None, SYMBOL_TABLE);
-        dir.write("index.nak", &index);
-        dir.write("index.sym", SYMBOL_TABLE.as_bytes());
-        dir.write("hello.nak", &build_image(&PUBLISHER_KEY, Some("hello")));
-        dir.write("large.nak", &build_large_image(&PUBLISHER_KEY, LARGE_IMAGE_CODE_BYTES));
-        let keys = TempDir::create("core-keys");
+        let ServedFolder { dir, keys, index } = folder.clone();
         let options = ServeOptions {
             target: dir.path().to_owned(),
             binds: vec![SERVER.ip()],
             port: Some(SERVER.port()),
-            keys: KeyFiles::Publisher(keys.write("publisher.key", &PUBLISHER_KEY)),
+            keys: KeyFiles::Publisher(keys.path().join("publisher.key")),
             limits,
             upstreams: upstreams.iter().map(|text| (*text).to_owned()).collect(),
             statics: statics.iter().map(|text| (*text).to_owned()).collect(),
@@ -1260,12 +1286,12 @@ impl Harness {
     }
 
     fn from_options(dir: TempDir, keys: TempDir, options: &ServeOptions, index: Vec<u8>, router: Router) -> Self {
-        Self::from_sized_options(dir, keys, options, index, router, TEST_IO_WORKERS)
+        Self::from_sized_options(Arc::new(dir), Arc::new(keys), options, index, router, TEST_IO_WORKERS)
     }
 
     fn from_sized_options(
-        dir: TempDir,
-        keys: TempDir,
+        dir: Arc<TempDir>,
+        keys: Arc<TempDir>,
         options: &ServeOptions,
         index: Vec<u8>,
         router: Router,

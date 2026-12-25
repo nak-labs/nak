@@ -9,7 +9,7 @@ use nak_abi::nak_file::{
     MIN_FRAME_ARENA_BYTES, NAK_MAGIC, OS_PAGE_BYTES, SIG_DOMAIN, SIGNED_HEADER_BYTES, TLV_TAG_KEY_CHAIN,
     TLV_TAG_SYM_HASH, TLV_TAG_TITLE, parse_nak_envelope, parse_trailing_tlv,
 };
-use nak_abi::rotation::{MAX_KEY_ROTATIONS, ROTATION_LINK_BYTES, build_rotation_message};
+use nak_abi::rotation::{MAX_KEY_ROTATIONS, ROTATION_LINK_BYTES};
 use nak_abi::update::{MAX_UPDATE_MANIFEST_BYTES, ReleaseVersion, UpdateFields, UpdateTarget, encode_update};
 use nak_pack::{
     UpdateFile, build_delegation_with_chain, build_endorsement, build_unsigned_update, derive_pubkey,
@@ -18,7 +18,8 @@ use nak_pack::{
 
 use super::*;
 use crate::test_support::{
-    NOT_AFTER, NOT_BEFORE, NOW, PUBLISHER_KEY, SANS, SERVER_KEY, build_leaf, build_rotated_key, build_rotated_leaf,
+    NOT_AFTER, NOT_BEFORE, NOW, PUBLISHER_KEY, SANS, SERVER_KEY, build_chain, build_leaf, build_rotated_key,
+    build_rotated_leaf,
 };
 
 const IDENTITY_POINT: [u8; 32] = {
@@ -206,18 +207,6 @@ fn a_delegation_whose_chain_holds_the_key_of_the_viewer_at_any_place_is_refused(
             Some(DelegationCheckError::LocalViewerKey)
         );
     }
-}
-
-fn build_chain(seeds: &[[u8; 32]]) -> Vec<u8> {
-    let genesis = derive_pubkey(&seeds[0]);
-    let mut chain = genesis.to_vec();
-    for (index, pair) in (1..).zip(seeds.windows(2)) {
-        let new_pubkey = derive_pubkey(&pair[1]);
-        let message = build_rotation_message(&genesis, index, &new_pubkey);
-        chain.extend_from_slice(&new_pubkey);
-        chain.extend_from_slice(&SigningKey::from_bytes(&pair[0]).sign(&message).to_bytes());
-    }
-    chain
 }
 
 fn build_key_chain_record(chain: &[u8]) -> Vec<u8> {

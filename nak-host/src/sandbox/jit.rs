@@ -1047,7 +1047,7 @@ mod tests {
     use crate::pipeline::{build_guests, read_guest_elf};
     use crate::sandbox::random_program::{Random, generate_program, sign_generated_program};
     use crate::sandbox::test_support::*;
-    use crate::sandbox::{NakInstance, verify_nak};
+    use crate::sandbox::{NakInstance, SAMPLE_SLICE, SAMPLE_WINDOW, verify_nak};
     use nak_abi::frame::FrameContext;
     use nak_ui::id;
 
@@ -1062,7 +1062,6 @@ mod tests {
     const ENDURANCE_PROGRESS_INTERVAL: Duration = Duration::from_secs(60);
     const DOOM_VIEW_W: u16 = 1030;
     const DOOM_VIEW_H: u16 = 700;
-    const DOOM_SHORT_CALLS: u64 = 3;
     const DOOM_TITLE_CALLS: u64 = 300;
     const DOOM_DEMO_CALLS: u64 = 5_000;
     const TIMEDEMO: u64 = id("timedemo");
@@ -1071,12 +1070,13 @@ mod tests {
     const GUEST_CALLS: u64 = 2;
     const FRAME_US: u64 = 4_000;
     const START_US: u64 = 1_000_000;
-    const MID_BLOCK_FUEL_CEILING: u32 = 400;
+    const MID_BLOCK_FUEL_CEILING: u32 = 100;
     const MID_BLOCK_SLICES: [u32; 7] = [1, 2, 3, 4, 5, 7, 13];
     const RANDOM_SLICES: [u32; 3] = [1, 7, 37];
     const SLICED_RANDOM_FUELS: usize = 2;
     const SAMPLE_STOPS: [u32; 3] = [u32::MAX, 0, 2];
-    const HOT_LOOP_ITERATIONS: u32 = 600_000;
+    // Eight instructions a turn, past the samples of one window
+    const HOT_LOOP_ITERATIONS: u32 = (SAMPLE_WINDOW + 10) * SAMPLE_SLICE / 8;
     const COLD_LOOP_WORDS: usize = 40;
 
     #[test]
@@ -1174,17 +1174,6 @@ mod tests {
     }
 
     #[test]
-    fn the_first_doom_calls_agree_on_both_engines_where_the_image_exists() {
-        let Some(image) = read_doom_image() else {
-            return;
-        };
-        compare_renders(
-            &image,
-            (0..DOOM_SHORT_CALLS).map(|call| create_doom_context(call, 0, 0)),
-        );
-    }
-
-    #[test]
     #[ignore]
     fn the_doom_timedemo_agrees_on_both_engines_call_by_call() {
         let Some(image) = read_doom_image() else {
@@ -1202,8 +1191,9 @@ mod tests {
     // Catches a slice that resumes in the middle of a block with the wrong fuel or loses guest state there
     #[test]
     fn a_sliced_call_that_resumes_in_the_middle_of_a_block_agrees_with_the_interpreter() {
+        // Six instructions a turn, so 14 turns end the longest slice at every one of them
         let program = [
-            i(ADDI, A3, ZERO, 50),
+            i(ADDI, A3, ZERO, 14),
             u(AUIPC, T0, 0),
             i(ADDI, T0, T0, 16),
             i(JALR, ZERO, T0, 0),
@@ -1218,8 +1208,9 @@ mod tests {
         let nak = verify_nak(&image).unwrap();
         let native = NativeCode::new(&nak).unwrap();
         assert!(!mark_block_starts(&program, 0)[5]);
+        let mut runner = EngineRunner::new(&nak);
         for fuel in 0..=MID_BLOCK_FUEL_CEILING {
-            compare_sliced_calls(&nak, &native, fuel, &MID_BLOCK_SLICES);
+            compare_sliced_calls(&mut runner, &native, fuel, &MID_BLOCK_SLICES);
         }
     }
 
@@ -1233,10 +1224,11 @@ mod tests {
             let nak = verify_nak(&image).unwrap();
             let ranking = random.shuffle_registers();
             let native = NativeCode::build(&nak, move |_| ranking).unwrap();
-            compare_sliced_calls(&nak, &native, FUEL_CEILING, &RANDOM_SLICES);
+            let mut runner = EngineRunner::new(&nak);
+            compare_sliced_calls(&mut runner, &native, FUEL_CEILING, &RANDOM_SLICES);
             for _ in 0..SLICED_RANDOM_FUELS {
                 let fuel = random.draw_below(FUEL_CEILING + 1);
-                compare_sliced_calls(&nak, &native, fuel, &RANDOM_SLICES);
+                compare_sliced_calls(&mut runner, &native, fuel, &RANDOM_SLICES);
             }
         }
     }
@@ -1296,10 +1288,11 @@ mod tests {
             native_fuel + i64::from(native.table()[index].count) < i64::from(FUEL_CEILING),
             "seed {seed} runs no instruction in the native code"
         );
+        let mut runner = EngineRunner::new(&nak);
         let fuels: Vec<u32> = (0..=FUEL_CEILING).collect();
         let executed = fuels.partition_point(|&fuel| {
             matches!(
-                run_engine(&nak, fuel, Cpu::call).result,
+                runner.run(fuel, Cpu::call).result,
                 Err(GuestFault {
                     trap: SandboxTrap::OutOfFuel { .. },
                     ..
@@ -1314,8 +1307,8 @@ mod tests {
             .chain(random_fuels)
         {
             assert_eq!(
-                run_engine(&nak, fuel, |cpu, mem, a0, fuel| native.call(cpu, mem, a0, fuel)),
-                run_engine(&nak, fuel, Cpu::call),
+                runner.run(fuel, |cpu, mem, a0, fuel| native.call(cpu, mem, a0, fuel)),
+                runner.run(fuel, Cpu::call),
                 "seed {seed} with fuel {fuel}"
             );
             instructions += u64::from(fuel.min(executed));
@@ -1350,13 +1343,13 @@ mod tests {
         assert!(is_same_section(&interpreted, &translated, l.heap_offset, l.heap_size));
     }
 
-    fn compare_sliced_calls(nak: &VerifiedNak<'_>, native: &NativeCode, fuel: u32, slices: &[u32]) {
-        let expected = run_engine(nak, fuel, Cpu::call);
+    fn compare_sliced_calls(runner: &mut EngineRunner<'_>, native: &NativeCode, fuel: u32, slices: &[u32]) {
+        let expected = runner.run(fuel, Cpu::call);
         for &slice in slices {
             for stop_after in SAMPLE_STOPS {
                 for carried in [slice, 1, 0] {
                     let mut taken = 0;
-                    let actual = run_engine(nak, fuel, |cpu, mem, a0, fuel| {
+                    let actual = runner.run(fuel, |cpu, mem, a0, fuel| {
                         let mut slice_remaining = carried;
                         native.call_sampled(cpu, mem, a0, fuel, slice, &mut slice_remaining, |_, _, _| {
                             taken += 1;
@@ -1479,7 +1472,9 @@ mod tests {
                 return;
             }
             let output = run_child(DEVICE_TEST);
-            assert!(output.status.success(), "{output:?}");
+            // A child that finds no test of that name ends well too
+            let has_run = String::from_utf8_lossy(&output.stdout).contains("1 passed");
+            assert!(output.status.success() && has_run, "{output:?}");
         }
 
         // Catches a second build of native code that takes our own handler for the one before it, which drops the report

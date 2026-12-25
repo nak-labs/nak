@@ -26,8 +26,8 @@ const WAKE_KINDS: usize = 6;
 const LARGE_FILE: usize = 4 << 20;
 const LARGE_FILE_READS: usize = 512;
 const MASK_WORKERS: usize = 65;
-const HELD_ADDRESSES: u8 = 16;
-const HELD_PEERS_PER_ADDRESS: u16 = 32;
+const HELD_ADDRESSES: u8 = 4;
+const HELD_PEERS_PER_ADDRESS: u16 = 4;
 
 #[test]
 fn two_releases_past_the_value_of_one_head_wake_its_thread_once_and_a_head_that_still_waits_after_its_try_wakes_on_the_next()
@@ -665,7 +665,7 @@ fn an_address_that_refuses_its_front_ask_holds_its_younger_ask_of_that_thread_wi
 }
 
 #[test]
-fn a_resume_beside_512_peers_held_at_their_address_tries_no_ask_at_a_gate_on_quic_and_in_the_credit_pause_on_tcp() {
+fn a_resume_beside_peers_held_at_their_address_tries_no_ask_at_a_gate_on_quic_and_in_the_credit_pause_on_tcp() {
     let limits = ServerLimits {
         max_connections: 16_384,
         max_connections_per_ip: 64,

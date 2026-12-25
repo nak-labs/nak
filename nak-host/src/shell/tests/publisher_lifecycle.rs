@@ -20,7 +20,7 @@ const PANIC_FUNCTION: &str = "crash::unwrap_missing_value";
 const NULL_WRITE_FUNCTION: &str = "crash::write_through_null_pointer";
 const CRASH_SOURCE: &str = "crash/src/main.rs";
 const STALE_PANIC_FUNCTION: &str = "crash::unwrap_absent_value";
-const STALE_TABLE_NOTICE: &str = "warning: Skipped app.sym (from another build)";
+const STALE_TABLE_NOTICE: &str = "warning: Skipped app.sym";
 const STOPPED_LINE: &str = "Stopped at pc ";
 const CRASH_NULL_WRITE: u64 = id("null-write");
 const COUNTER_MINUS: u64 = id("minus");
@@ -97,7 +97,10 @@ fn a_published_app_goes_from_a_faulting_release_through_refused_keys_to_a_key_ro
 
     let stale = StageServer::start("stale", crash(&genesis), SymbolFile::Stale);
     assert!(
-        stale.notices.iter().any(|notice| notice == STALE_TABLE_NOTICE),
+        stale
+            .notices
+            .iter()
+            .any(|notice| notice.starts_with(STALE_TABLE_NOTICE)),
         "{:?}",
         stale.notices
     );

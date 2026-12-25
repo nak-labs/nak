@@ -15,7 +15,7 @@ use nak_abi::wire::{TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_OUT_OF_MEMORY};
 
 const VIEW_HEIGHT: i32 = 200;
 const ROW_HEIGHT: u16 = 20;
-const LARGE_COPY: usize = 20 << 20;
+const COPY_BYTES: usize = 4096;
 
 // Catches a gallery that fetches past `MAX_PICTURE_FETCHES` or far pictures ahead of near ones, and a fetch that goes on
 // after its picture scrolled past the stop clip, which keeps the count away from the pictures the View shows.
@@ -189,41 +189,23 @@ fn a_fragment_names_the_same_picture_and_a_bad_path_or_a_missing_origin_breaks_w
 // file fetched again that a decode reads with the header of the copy before it, past the walk of its own bytes.
 #[test]
 fn a_copy_past_the_budget_leaves_and_its_picture_fetches_again_when_a_decode_asks_for_it() {
-    let mut solver = build_gallery(&["/old.png", "/new.png"]);
-    let (mut net, sent) = build_net();
-    let mut images = PathImages::default();
-    let mut log = RequestLog::default();
-    let now = Instant::now();
-    bind_and_fetch(&mut images, &mut solver, &mut net, 0, now);
-    let tickets: Vec<u64> = sent.collect().pictures.iter().map(|&(ticket, _)| ticket).collect();
-    let old_id = solver.encoded_pictures()[0].id;
-    let mut large = PNG.to_vec();
-    large.resize(LARGE_COPY, 0);
-    images.finish(tickets[0], build_file(large.clone()), &mut log, now);
+    let OldPicture {
+        mut images,
+        net,
+        id,
+        ticket,
+        mut log,
+        now,
+    } = fetch_old_picture_again();
+    images.finish(ticket, build_file(pad_copy(PNG, 0)), &mut log, now);
+    assert!(images.find_source(id).is_none());
     images.accept_header(
-        old_id,
-        read_current_header(&images, old_id, parse_header(PNG)),
+        id,
+        read_current_header(&images, id, parse_header(PNG)),
         &mut log,
         Some(&net),
     );
-    let mut solver = build_gallery(&["/new.png"]);
-    images.bind(&mut solver, Some(&net), &mut log, now);
-    images.finish(tickets[1], build_file(large.clone()), &mut log, now);
-    images.drop_copies(&solver, iter::empty(), LARGE_COPY, CopyTier::Drawn);
-    assert!(images.find_source(old_id).is_none());
-    images.start_fetches(&solver, iter::once(old_id), &mut net, now);
-    let again = sent.collect().pictures;
-    assert_eq!(again.len(), 1);
-    assert_eq!(&again[0].1.path[..], b"/old.png");
-    images.finish(again[0].0, build_file(large), &mut log, now);
-    assert!(images.find_source(old_id).is_none());
-    images.accept_header(
-        old_id,
-        read_current_header(&images, old_id, parse_header(PNG)),
-        &mut log,
-        Some(&net),
-    );
-    assert!(images.find_source(old_id).is_some());
+    assert!(images.find_source(id).is_some());
 }
 
 // Catches copies of the current frame that stay past the limit, a drop that takes a copy whose decode is pending, which
@@ -345,40 +327,25 @@ fn a_picture_sized_by_its_prefix_fetches_again_for_a_decode_after_its_fetch_stop
 // generation the entry left, so its answer panics or leaves the fetch in flight for good.
 #[test]
 fn a_header_that_renews_the_generation_keeps_the_fetch_in_flight_on_the_new_one() {
-    let mut solver = build_gallery(&["/old.png", "/new.png"]);
-    let (mut net, sent) = build_net();
-    let mut images = PathImages::default();
-    let mut log = RequestLog::default();
-    let now = Instant::now();
-    bind_and_fetch(&mut images, &mut solver, &mut net, 0, now);
-    let tickets: Vec<u64> = (sent.collect().pictures.iter()).map(|&(ticket, _)| ticket).collect();
-    let old_id = solver.encoded_pictures()[0].id;
-    let mut large = PNG.to_vec();
-    large.resize(LARGE_COPY, 0);
-    images.finish(tickets[0], build_file(large.clone()), &mut log, now);
-    images.accept_header(
-        old_id,
-        read_current_header(&images, old_id, parse_header(PNG)),
-        &mut log,
-        Some(&net),
-    );
-    let mut solver = build_gallery(&["/new.png"]);
-    images.bind(&mut solver, Some(&net), &mut log, now);
-    images.finish(tickets[1], build_file(large), &mut log, now);
-    images.drop_copies(&solver, iter::empty(), LARGE_COPY, CopyTier::Drawn);
-    images.start_fetches(&solver, iter::once(old_id), &mut net, now);
-    let again = sent.collect().pictures[0].0;
+    let OldPicture {
+        mut images,
+        net,
+        id,
+        ticket,
+        mut log,
+        now,
+    } = fetch_old_picture_again();
     let other = encode_png([2, 2], &[9; 16]);
     assert!(images.accept_header(
-        old_id,
-        read_current_header(&images, old_id, parse_header(&other)),
+        id,
+        read_current_header(&images, id, parse_header(&other)),
         &mut log,
         Some(&net)
     ));
-    images.finish(again, build_file(other.clone()), &mut log, now);
+    images.finish(ticket, build_file(other.clone()), &mut log, now);
     assert!(!images.has_fetches());
     let renewed = build_id(images.generations["/old.png"]);
-    assert_ne!(renewed, old_id);
+    assert_ne!(renewed, id);
     let jobs = images.take_header_jobs(usize::MAX);
     assert!(jobs.iter().any(|job| job.id == renewed && *job.bytes == other));
 }
@@ -395,16 +362,15 @@ fn a_copy_whose_header_job_is_out_stays_past_the_limit_until_its_header_lands() 
     bind_and_fetch(&mut images, &mut solver, &mut net, 0, now);
     let tickets: Vec<u64> = (sent.collect().pictures.iter()).map(|&(ticket, _)| ticket).collect();
     let old_id = solver.encoded_pictures()[0].id;
-    let mut large = PNG.to_vec();
-    large.resize(LARGE_COPY, 0);
-    images.finish(tickets[0], build_file(large.clone()), &mut log, now);
+    let file = pad_copy(PNG, 0);
+    images.finish(tickets[0], build_file(file.clone()), &mut log, now);
     let first = images.take_header_jobs(usize::MAX);
     let mut solver = build_gallery(&["/new.png"]);
     images.bind(&mut solver, Some(&net), &mut log, now);
-    images.finish(tickets[1], build_file(large), &mut log, now);
-    assert_eq!(images.count_pinned_bytes(iter::empty()), 2 * LARGE_COPY);
+    images.finish(tickets[1], build_file(file), &mut log, now);
+    assert_eq!(images.count_pinned_bytes(iter::empty()), 2 * COPY_BYTES);
     assert_eq!(
-        images.drop_copies(&solver, iter::empty(), LARGE_COPY, CopyTier::Drawn),
+        images.drop_copies(&solver, iter::empty(), COPY_BYTES, CopyTier::Drawn),
         0
     );
     assert!(images.accept_header(
@@ -415,8 +381,8 @@ fn a_copy_whose_header_job_is_out_stays_past_the_limit_until_its_header_lands() 
     ));
     assert!(images.find_source(old_id).is_some());
     assert_eq!(
-        images.drop_copies(&solver, iter::empty(), LARGE_COPY, CopyTier::Drawn),
-        LARGE_COPY
+        images.drop_copies(&solver, iter::empty(), COPY_BYTES, CopyTier::Drawn),
+        COPY_BYTES
     );
     assert!(images.find_source(old_id).is_none());
 }
@@ -425,43 +391,20 @@ fn a_copy_whose_header_job_is_out_stays_past_the_limit_until_its_header_lands() 
 // levels of the old bytes show beside levels of the new ones
 #[test]
 fn a_refetched_file_with_the_same_header_and_other_bytes_retires_the_old_generation() {
-    let mut solver = build_gallery(&["/old.png", "/new.png"]);
-    let (mut net, sent) = build_net();
-    let mut images = PathImages::default();
-    let mut log = RequestLog::default();
-    let now = Instant::now();
-    bind_and_fetch(&mut images, &mut solver, &mut net, 0, now);
-    let tickets: Vec<u64> = (sent.collect().pictures.iter()).map(|&(ticket, _)| ticket).collect();
-    let old_id = solver.encoded_pictures()[0].id;
-    let mut large = PNG.to_vec();
-    large.resize(LARGE_COPY, 0);
-    images.finish(tickets[0], build_file(large.clone()), &mut log, now);
-    let first = images.take_header_jobs(usize::MAX);
-    images.accept_header(
-        old_id,
-        read_job_header(&first[0], parse_header(PNG)),
-        &mut log,
-        Some(&net),
-    );
-    let mut solver = build_gallery(&["/new.png"]);
-    images.bind(&mut solver, Some(&net), &mut log, now);
-    images.finish(tickets[1], build_file(large), &mut log, now);
-    images.drop_copies(&solver, iter::empty(), LARGE_COPY, CopyTier::Drawn);
-    images.start_fetches(&solver, iter::once(old_id), &mut net, now);
-    let again = sent.collect().pictures[0].0;
-    let mut other = PNG.to_vec();
-    other.resize(LARGE_COPY, 1);
-    images.finish(again, build_file(other), &mut log, now);
-    let second = images.take_header_jobs(usize::MAX);
-    let current = (second.iter()).find(|job| job.id == old_id).unwrap();
-    assert!(images.accept_header(
-        old_id,
-        read_job_header(current, parse_header(PNG)),
-        &mut log,
-        Some(&net)
-    ));
-    assert_ne!(build_id(images.generations["/old.png"]), old_id);
-    assert!(images.take_dead_generations().contains(&old_id));
+    let OldPicture {
+        mut images,
+        net,
+        id,
+        ticket,
+        mut log,
+        now,
+    } = fetch_old_picture_again();
+    images.finish(ticket, build_file(pad_copy(PNG, 1)), &mut log, now);
+    let jobs = images.take_header_jobs(usize::MAX);
+    let job = jobs.iter().find(|job| job.id == id).unwrap();
+    assert!(images.accept_header(id, read_job_header(job, parse_header(PNG)), &mut log, Some(&net)));
+    assert_ne!(build_id(images.generations["/old.png"]), id);
+    assert!(images.take_dead_generations().contains(&id));
 }
 
 // Catches an entry the frames leave out that stays past `IMAGE_CLOCK` and keeps its decoded levels and its GPU image.
@@ -638,6 +581,54 @@ fn bind_and_fetch(images: &mut PathImages, solver: &mut LayoutSolver, net: &mut 
         &mut vec![GpuPrimitive::default(); 256],
     );
     images.start_fetches(solver, iter::empty(), net, now);
+}
+
+#[rustfmt::skip]
+struct OldPicture {
+    images : PathImages,
+    net    : GuestNet,
+    id     : EncodedId,
+    ticket : u64,
+    log    : RequestLog,
+    now    : Instant,
+}
+
+/// `/old.png` after its copy left for the one of `/new.png`, with the fetch in flight that a decode asked for.
+fn fetch_old_picture_again() -> OldPicture {
+    let mut solver = build_gallery(&["/old.png", "/new.png"]);
+    let (mut net, sent) = build_net();
+    let mut images = PathImages::default();
+    let mut log = RequestLog::default();
+    let now = Instant::now();
+    bind_and_fetch(&mut images, &mut solver, &mut net, 0, now);
+    let tickets: Vec<u64> = (sent.collect().pictures.iter()).map(|&(ticket, _)| ticket).collect();
+    let id = solver.encoded_pictures()[0].id;
+    images.finish(tickets[0], build_file(pad_copy(PNG, 0)), &mut log, now);
+    let jobs = images.take_header_jobs(usize::MAX);
+    images.accept_header(id, read_job_header(&jobs[0], parse_header(PNG)), &mut log, Some(&net));
+    let mut solver = build_gallery(&["/new.png"]);
+    images.bind(&mut solver, Some(&net), &mut log, now);
+    images.finish(tickets[1], build_file(pad_copy(PNG, 0)), &mut log, now);
+    images.drop_copies(&solver, iter::empty(), COPY_BYTES, CopyTier::Drawn);
+    assert!(images.find_source(id).is_none());
+    images.start_fetches(&solver, iter::once(id), &mut net, now);
+    let again = sent.collect().pictures;
+    assert_eq!(again.len(), 1);
+    assert_eq!(&again[0].1.path[..], b"/old.png");
+    OldPicture {
+        images,
+        net,
+        id,
+        ticket: again[0].0,
+        log,
+        now,
+    }
+}
+
+fn pad_copy(picture: &[u8], fill: u8) -> Vec<u8> {
+    let mut file = picture.to_vec();
+    file.resize(COPY_BYTES, fill);
+    file
 }
 
 fn build_net() -> (GuestNet, SentCommands) {

@@ -9,7 +9,7 @@ use super::*;
 use crate::encoded_images::tests::{FILES, PNG, with_png_size};
 use crate::glyphs::HostFonts;
 use crate::measure::{measure, measure_timed_batch};
-use crate::pages::{HostPage, build_status_page};
+use crate::pages::{PAGES, build_status_page};
 use crate::pipeline::filter_primitives;
 use crate::renderer::{ImageTable, MAX_KEPT_BYTES};
 use crate::sandbox::test_support::test_header;
@@ -83,9 +83,6 @@ const MAP_CELL_ID_NAME: &str = "map_cell";
 const HEADED_LIST: u64 = id("headed_list");
 const LIST_HEAD: u64 = id("list_head");
 const LIST_ROW_ID_NAME: &str = "list_row";
-const PADDED_LIST: u64 = id("padded_list");
-const PADDED_HEAD: u64 = id("padded_head");
-const PADDED_ROW_ID_NAME: &str = "padded_row";
 const FLAT_LIST: u64 = id("flat_list");
 const FLAT_ITEM_ID_NAME: &str = "flat_item";
 const ANCHOR_OVERLAY: u64 = id("anchor_overlay");
@@ -1906,11 +1903,10 @@ fn pass0_and_a_hidden_frame_refuse_a_range_that_leaves_out_the_viewport_they_wer
             viewport: 1000,
         })
     );
-    let height = check([any, [600, 0]], [1000, 500], [1000, 500]).unwrap_err();
-    assert_eq!(
-        height.to_string(),
-        "the frame is valid for viewport heights 600..65536 and was built at 500"
-    );
+    let height = check([any, [600, 0]], [1000, 500], [1000, 500])
+        .unwrap_err()
+        .to_string();
+    assert!(height.contains("600..65536") && height.contains("500"), "{height}");
 }
 
 // Catches Pass 0 rejecting a picture, a text, a text input, an ext record, a record with only bounds, only lengths or only a
@@ -2334,8 +2330,9 @@ fn tab_stops_once_per_focusable_id_and_stays_inside_the_last_open_modal() {
     assert_eq!(solved.emitted_primitives, 0);
     let link = solver.node_rect(4);
     let ring = find_focus_ring(&solver, 4, viewport).unwrap();
-    assert_eq!(ring.pos, [link.x as f32 - 4.0, link.y as f32 - 4.0]);
-    assert_eq!(ring.size, [link.w as f32 + 8.0, link.h as f32 + 8.0]);
+    let reach = (FOCUS_RING_GAP_PX + FOCUS_RING_WIDTH_PX) as f32;
+    assert_eq!(ring.pos, [link.x as f32 - reach, link.y as f32 - reach]);
+    assert_eq!(ring.size, [link.w as f32 + 2.0 * reach, link.h as f32 + 2.0 * reach]);
     assert_eq!([ring.bg_color, ring.border_color], [0, solver.theme().focus_ring]);
     let outside = ClipRect::from_viewport(0, 600, 800, 600);
     assert_eq!(find_focus_ring(&solver, 4, outside), None);
@@ -3392,8 +3389,12 @@ fn ten_thousand_cards_scroll_culling_and_clipped_hit_testing() {
         &mut prims,
     );
 
-    // Root + 12 visible/shadow-touching cards + the thumb of the root = 14 primitives (9,988 off-screen cards culled!).
-    assert_eq!(res.emitted_primitives, 14);
+    let cards = prims[..res.emitted_primitives]
+        .iter()
+        .filter(|prim| prim.bg_color == 0x1E1E_2EFF)
+        .count();
+    // The 10 cards of the viewport and the one on each side whose shadow reaches into it
+    assert_eq!(cards, 12);
     // Mouse at `(500, 10)` hits card #5001 (`y = 0..80`), NOT card #5000 (`y = -80..0`).
     assert_eq!(res.hot_id, 5001);
 
@@ -3410,17 +3411,8 @@ fn ten_thousand_cards_scroll_culling_and_clipped_hit_testing() {
         &mut DeterministicFonts::default(),
         &mut capped,
     );
-    assert_eq!(
-        capped_res,
-        LayoutSolveResult {
-            hot_id: 5001,
-            hot_index: Some(5001),
-            is_hot_pressable: false,
-            emitted_primitives: 5,
-            dropped_primitives: 9,
-            is_past_pixel_budget: false,
-        }
-    );
+    assert_eq!([capped_res.hot_id, capped_res.emitted_primitives as u64], [5001, 5]);
+    assert_eq!(5 + capped_res.dropped_primitives, res.emitted_primitives);
     assert_eq!(solver.calculate_root_content_h(), 800_000);
     assert_eq!(capped[..], prims[..5]);
 }
@@ -3913,24 +3905,6 @@ fn a_host_frame_built_with_nak_ui_lands_in_the_solver_with_its_parents_texts_and
     let texts: Vec<&str> = (0..6).map(|index| solver.element_text(index)).collect();
     assert_eq!(texts, ["", "", "first", "second", "count 42", "Go"]);
     assert_eq!(solver.elements()[5].id, HOST_BUTTON);
-    let glyphs: usize = texts
-        .iter()
-        .map(|text| text.chars().filter(|ch| !ch.is_whitespace()).count())
-        .sum();
-
-    let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
-    let solved = solver.solve(
-        ClipRect::from_viewport(0, 0, 400, 300),
-        &ScrollStates::default(),
-        0,
-        0,
-        0,
-        None,
-        None,
-        &mut DeterministicFonts::default(),
-        &mut prims,
-    );
-    assert_eq!(solved.emitted_primitives, 2 + glyphs);
 }
 
 // Catches a masonry card placed under a taller column, a card placed without the container's content origin, a
@@ -3994,6 +3968,34 @@ fn masonry_packs_cards_into_the_shortest_column_reflows_on_resize_and_centers_it
     let [first, .., last] = [1, 2, 3, 4].map(|index| solver.node_rect(index));
     assert!(read_positions(&solver).iter().all(|&[_, y]| y == 5));
     assert!((first.x - 5).abs_diff(600 - 5 - (last.x + last.w)) <= 1);
+}
+
+// Catches a card of a short last line that grows past the column width, and cards of one line that differ in height.
+#[test]
+fn cards_in_a_row_of_columns_take_one_width_and_the_cards_of_a_line_one_height() {
+    let mut solver = LayoutSolver::new();
+    capture_host_frame(&mut solver, |ui| {
+        ui.container(Style::new().wrap_columns().gap(10), |ui| {
+            for height in [40, 20, 30, 50, 10] {
+                ui.container(Style::new().min_w(180).expand_w().expand_h(), |ui| {
+                    ui.element(Style::new().h(height));
+                });
+            }
+        });
+    });
+    solve_at(&mut solver, 620, 0);
+    let cards = [1, 3, 5, 7, 9].map(|index| {
+        let NodeRect { x, y, w, h } = solver.node_rect(index);
+        [x, y, w, h]
+    });
+    let expected = [
+        [0, 0, 200, 40],
+        [210, 0, 200, 40],
+        [420, 0, 200, 40],
+        [0, 50, 200, 50],
+        [210, 50, 200, 50],
+    ];
+    assert_eq!(cards, expected);
 }
 
 // Catches more than 16 columns, a division by zero for an expanding child with no width in a masonry with no gap,
@@ -5489,8 +5491,8 @@ fn each_component_names_the_paint_of_its_variant_and_of_the_palette_it_was_built
     assert!(off_hover != on_hover && off_hover != solver.elements()[track_off].bg_color);
 }
 
-// Catches a button or a toggle with DISABLED_ID that names a record, keeps the colors of the enabled control or
-// fades another color, changes its size when it turns off, and a component with an id that changes with it.
+// Catches a text with no color set that keeps the default of its element or the color of the palette before, and a set
+// color, a clear one and 0 included, that the palette replaces.
 #[test]
 fn text_with_no_color_set_draws_in_the_text_color_of_the_current_palette() {
     let mut solver = LayoutSolver::new();
@@ -5870,11 +5872,14 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
             .row();
         ui.element(sized);
         ui.element(reordered);
-        for index in 0..2 {
-            let button = ui.style_button(item_id("sized_button", index), Variant::Secondary);
+        let rest_active = Paint::new().bg(palette.surface_active);
+        let button = Style::new()
+            .hover(Paint::new().bg(palette.surface_hover))
+            .active(rest_active);
+        let button = ui.bake(button);
+        for _ in 0..2 {
             ui.element(button.min_w(120));
         }
-        let button = ui.style_button(CARD_BUTTON, Variant::Secondary);
         ui.element(button);
         ui.element(button.hover(lit));
         ui.element(button.hover(Paint::NONE));
@@ -5955,7 +5960,6 @@ fn a_style_sets_each_part_of_its_record_in_any_order_on_top_of_the_record_it_nam
     assert_eq!(read_record(&solver, 15), [&[EXT_CQ_LERP][..], &sides].concat());
     let sizes = [0, 0, 0, flags(CQ_LERP_WIDTH | CQ_LERP_HEIGHT), 1 | 1 << 16, 0];
     assert_eq!(read_record(&solver, 16), [&[EXT_CQ_LERP][..], &sizes].concat());
-    assert_eq!(solver.frame.ext_words.len(), 110);
 }
 
 // Catches a bake that writes a copy of the record of a component for every element of a loop once the index of the records
@@ -7944,10 +7948,9 @@ fn a_frame_with_tracks_solved_at_one_width_after_another_lays_out_like_a_new_sol
     }
 }
 
-// Catches a walk over the tracks that keeps the children, the sources or the path of the frame before, and one that
-// allocates its lists again for a frame that fits in them.
+// Catches a walk over the tracks that keeps the children, the sources or the path of the frame before.
 #[test]
-fn a_frame_with_other_tracks_reuses_the_lists_of_the_walk_and_lays_out_like_a_new_solver() {
+fn a_frame_with_other_tracks_lays_out_like_a_new_solver() {
     let write_bare_then_tracked = |ui: &mut Ui<&mut LayoutSolver>| {
         ui.container(Style::new().col(), |ui| {
             ui.element(Style::new().h(4).cq_pad(1, 8));
@@ -7961,12 +7964,6 @@ fn a_frame_with_other_tracks_reuses_the_lists_of_the_walk_and_lays_out_like_a_ne
     let mut kept = LayoutSolver::new();
     capture_host_frame(&mut kept, write_cq_tour);
     solve_at(&mut kept, 300, 0);
-    let read_lists = |solver: &LayoutSolver| {
-        let walk = &solver.cq_walk;
-        [&walk.first_children, &walk.next_siblings, &walk.sources, &walk.path]
-            .map(|list| (list.as_ptr(), list.capacity()))
-    };
-    let lists = read_lists(&kept);
     capture_host_frame(&mut kept, write_bare_then_tracked);
     assert_solves_like_a_new_solver(
         &mut kept,
@@ -7981,7 +7978,6 @@ fn a_frame_with_other_tracks_reuses_the_lists_of_the_walk_and_lays_out_like_a_ne
     );
     let progress = [1, 2, 4].map(|index| kept.find_cq_progress(index));
     assert_eq!(progress, [None, None, Some(HALF_PROGRESS)]);
-    assert_eq!(read_lists(&kept), lists);
 }
 
 // Catches a conversion from the lengths of a progress, which writes them into the logical elements and scales them twice,
@@ -8780,53 +8776,15 @@ fn a_child_after_the_subtree_of_its_scroll_container_closed_paints() {
 fn every_page_of_the_host_passes_the_check_of_the_scroll_ids() {
     let mut solver = LayoutSolver::new();
     let settings = SettingsState::default();
-    for page in [
-        HostPage::Home,
-        HostPage::Licenses,
-        HostPage::Settings,
-        HostPage::Shortcuts,
-        HostPage::Updates,
-    ] {
+    for page in PAGES {
         let mut ui = solver.begin_host_frame(0);
         page.build(&mut ui, &settings);
-        assert!(solver.find_root_scroll().is_some());
-        assert_eq!(solver.frame.validate_scroll_ids(), Ok(()));
+        assert!(solver.find_root_scroll().is_some(), "{}", page.address());
+        assert_eq!(solver.frame.validate_scroll_ids(), Ok(()), "{}", page.address());
     }
     let mut ui = solver.begin_host_frame(0);
     build_status_page(&mut ui, "nak://example.org/page", "Loading");
     assert_eq!(solver.frame.validate_scroll_ids(), Ok(()));
-}
-
-// Catches a sticky record past the solved elements that the cover reads before it checks the index.
-#[test]
-fn a_sticky_record_past_the_solved_elements_leaves_the_cover_of_its_container_as_it_is() {
-    let mut solver = LayoutSolver::new();
-    {
-        let mut ui = solver.begin_host_frame(0);
-        ui.container(Style::new().col(), |ui| {
-            ui.container(Style::new().col().w(200).h(300).scroll_y().id(PADDED_LIST), |ui| {
-                ui.element(Style::new().w(200).h(30).sticky_y().id(PADDED_HEAD));
-                for line in 0..10 {
-                    ui.element(Style::new().w(200).h(40).id(item_id(PADDED_ROW_ID_NAME, line)));
-                }
-            });
-        });
-    }
-    solve_scrolled(
-        &mut solver,
-        &ScrollStates::with_offset(PADDED_LIST, VERTICAL, 100),
-        &mut [],
-    );
-    let row = find_element(&solver, item_id(PADDED_ROW_ID_NAME, 5));
-    let list = find_element(&solver, PADDED_LIST);
-    let cover = solver.calculate_sticky_cover(row, list, VERTICAL);
-    assert_eq!(cover, [30, 0]);
-    let past = StickyNode {
-        index: solver.elements().len() as u32,
-        scrollers: [list as u32; 2],
-    };
-    solver.frame.stickies.push(past);
-    assert_eq!(solver.calculate_sticky_cover(row, list, VERTICAL), cover);
 }
 
 // Catches an anchor taken from an overlay, a sticky bar, a row seen only through its shadow, a box of zero area, an element

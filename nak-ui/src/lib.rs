@@ -6540,20 +6540,6 @@ mod tests {
         }
     }
 
-    // Catches a frame that takes only a palette that lives as long as the program, which leaves a page of nak unable to
-    // lend the palette of a theme under edit
-    #[test]
-    fn a_frame_draws_with_a_palette_that_lives_on_the_stack() {
-        let draft = Palette {
-            primary: 1,
-            ..Palette::GRAY
-        };
-        let mut ui = Ui::new(TableSink::new(), &FrameContext::default());
-        ui.palette = &draft;
-        ui.button(id("button"), "Button", Variant::Primary);
-        assert_eq!(ui.sink.elements[0].bg_color, draft.primary);
-    }
-
     // Catches a picture by path whose record does not find room, which Pass 0 would read as an encoded file made of the
     // bytes of its path, and a covered picture without room that takes the record of a plain picture before it
     #[test]

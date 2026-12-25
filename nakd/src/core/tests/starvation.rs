@@ -727,10 +727,10 @@ fn after_an_ask_of_16_mib_passes_the_asks_of_64_kib_of_the_next_window_set_pass_
         let cap = shared.rules().cap;
         let mut teacher = Client::connect_at(&mut harness, Transport::Tcp, ipv4_client(40, 50_000));
         let lesson = teacher.send(&mut harness, &build_query(b"/learn"));
-        while matches!(teacher.read(&mut harness, lesson), Seen::Open(_)) {}
+        teacher.stop(&mut harness, lesson, ERR_CANCELLED);
         assert!(
             find_exchange(&harness, &teacher, lesson).is_none(),
-            "{transport:?} the ack of the last byte of the lesson reaches the server"
+            "{transport:?} the stop of the lesson frees its reply"
         );
         let mut asks: Vec<Client> = (0..3)
             .map(|port| Client::connect_at(&mut harness, transport, ipv4_client(30, 50_000 + port)))
@@ -1225,7 +1225,7 @@ fn a_core_that_ticked_a_window_without_a_peer_arms_its_tick_for_a_reply_that_sta
     let started = shared.started();
     let mut teacher = Client::connect_at(&mut cores.harness, Transport::Tcp, ipv4_client(40, 50_000));
     let lesson = teacher.send(&mut cores.harness, &build_query(b"/big"));
-    while matches!(teacher.read(&mut cores.harness, lesson), Seen::Open(_)) {}
+    teacher.stop(&mut cores.harness, lesson, ERR_CANCELLED);
     let mut waiter = Client::connect_at(&mut cores.harness, Transport::Tcp, ipv4_client(30, 50_000));
     let filler = fill_memory_of_another_ip(&cores.harness, 32 << 10);
     start_upload(&mut cores.harness, &mut waiter, HONEST_BODY);

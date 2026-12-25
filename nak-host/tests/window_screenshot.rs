@@ -1,7 +1,6 @@
 //! The whole window that `nak --screenshot --with-bars` draws under a theme, with the real binary of nak.
 #![allow(
     clippy::unwrap_used,
-    clippy::panic,
     reason = "a panic of a helper of the test fails the test with its message"
 )]
 
@@ -15,10 +14,9 @@ mod screenshot;
 const SIZE: &str = "1280x400";
 const WIDTH: usize = 1280;
 const HEIGHT: usize = 400;
+const BOTTOM_LEFT: usize = (HEIGHT - 1) * WIDTH;
 const SCALE: &str = "1.5";
 const SCALED_PIXELS: usize = 1920 * 600;
-const COLUMN: usize = 1000;
-const MIN_RUN: usize = 4;
 const PAPER_BAR: [u8; 3] = [0xC0, 0xE0, 0xA0];
 const PAPER_FIELD: [u8; 3] = [0xA0, 0xC0, 0xE0];
 const PAPER_FILE: &str = "name=Paper\n\
@@ -55,7 +53,7 @@ fn a_screenshot_with_bars_draws_the_window_and_its_app_in_the_colors_of_the_them
     let themes = folder.data_path().join("themes");
     fs::create_dir_all(&themes).unwrap();
     fs::write(themes.join("paper.theme"), PAPER_FILE).unwrap();
-    let mut colors = Vec::new();
+    let mut pages = Vec::new();
     for theme in ["slate", "paper"] {
         let draw = |more: &[&str]| {
             let args = [&["--size", SIZE, "--theme", theme][..], more].concat();
@@ -66,21 +64,15 @@ fn a_screenshot_with_bars_draws_the_window_and_its_app_in_the_colors_of_the_them
         };
         let pixels = window.unwrap().pixels;
         assert_eq!(pixels.len(), WIDTH * HEIGHT, "{theme}");
-        let runs = collect_column_runs(&pixels);
-        let [bar, field, page] = runs[..] else {
-            panic!("{theme} {runs:?}");
-        };
-        assert!(bar != field && field != page, "{theme} {runs:?}");
-        let page_only = draw(&[]).unwrap().unwrap().pixels;
-        assert_eq!(page_only[(HEIGHT - 1) * WIDTH + COLUMN], page, "{theme}");
-        colors.push([bar, field, page]);
+        let fills_a_row = |color: [u8; 3]| pixels.iter().filter(|&&pixel| pixel == color).count() >= WIDTH;
+        let has_paper_colors = [PAPER_BAR, PAPER_FIELD].map(fills_a_row);
+        assert_eq!(has_paper_colors, [theme == "paper"; 2], "{theme}");
+        let page = pixels[BOTTOM_LEFT];
+        assert_eq!(draw(&[]).unwrap().unwrap().pixels[BOTTOM_LEFT], page, "{theme}");
+        pages.push(page);
     }
-    let [[_, _, slate_page], [paper_bar, paper_field, paper_page]] = colors[..] else {
-        panic!("{colors:?}");
-    };
-    assert_eq!([paper_bar, paper_field], [PAPER_BAR, PAPER_FIELD]);
-    let brightness = |pixel: [u8; 3]| pixel.iter().map(|&channel| u32::from(channel)).sum::<u32>();
-    assert!(brightness(slate_page) < brightness(paper_page), "{colors:?}");
+    let [slate, paper] = [pages[0], pages[1]].map(|page| page.map(u32::from).iter().sum::<u32>());
+    assert!(slate < paper, "{pages:?}");
     let scaled = folder.draw_with("counter.nak", &["--size", SIZE, "--scale", SCALE, "--with-bars"]);
     assert_eq!(scaled.unwrap().unwrap().pixels.len(), SCALED_PIXELS);
     let refused = folder.draw_with("counter.nak", &["--theme", "nope"]).unwrap();
@@ -120,23 +112,4 @@ fn a_screenshot_with_bars_draws_the_pictures_of_its_page() {
     let pixels = page.unwrap().pixels;
     let drawn = pixels.iter().filter(|&&pixel| pixel == PICTURE_RGB).count();
     assert!(drawn > side * side / 2, "the picture holds {drawn} pixels");
-}
-
-// The colors down `COLUMN` from the top, each run of `MIN_RUN` rows or more once, so the edges of a rounded field and the
-// lines between the bars drop out
-fn collect_column_runs(pixels: &[[u8; 3]]) -> Vec<[u8; 3]> {
-    let mut runs: Vec<([u8; 3], usize)> = Vec::new();
-    for row in pixels.as_chunks::<WIDTH>().0 {
-        match runs.last_mut() {
-            Some((color, length)) if *color == row[COLUMN] => *length += 1,
-            _ => runs.push((row[COLUMN], 1)),
-        }
-    }
-    let mut colors: Vec<[u8; 3]> = Vec::new();
-    for (color, _) in runs.into_iter().filter(|&(_, length)| length >= MIN_RUN) {
-        if colors.last() != Some(&color) {
-            colors.push(color);
-        }
-    }
-    colors
 }

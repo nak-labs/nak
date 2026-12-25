@@ -4,6 +4,7 @@ use std::path::MAIN_SEPARATOR;
 use nak_abi::rotation::LOCAL_VIEWER_KEY;
 use nak_abi::wire::TRANSPORT_ERR_NO_NETWORK_ORIGIN;
 
+use super::pages::messages::CANNOT_OPEN;
 use super::*;
 use crate::settings::AppTheme;
 use crate::theme::{LIGHT, MOCHA};
@@ -80,9 +81,8 @@ fn enter_on_the_bar_back_and_a_copied_view_stay_on_the_document() {
     shell.follow_link_target(0, Ok("/b.md".to_owned()), LinkOpening::Here, 1280, 800);
     wait_for_text(&mut shell, &mut buffers, "page b");
     assert_eq!(shell.view(0).serial(), serial);
-    let unopened = "This file does not exist, or nak cannot open it.";
     shell.follow_link_target(0, Ok("/gone.md".to_owned()), LinkOpening::Here, 1280, 800);
-    wait_for_text(&mut shell, &mut buffers, unopened);
+    wait_for_text(&mut shell, &mut buffers, CANNOT_OPEN);
     shell.navigate(0, Navigation::Back, 1280, 800);
     wait_for_text(&mut shell, &mut buffers, "page b");
     open_through_bar(&mut shell, "about:home");

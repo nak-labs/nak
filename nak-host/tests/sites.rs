@@ -28,10 +28,10 @@ struct Nakd {
 }
 
 impl Nakd {
-    fn start(folder: &Path, upstream: u16, port: &str) -> Self {
+    fn start(folder: &Path, upstream: u16) -> Self {
         let mut child = Command::new(find_binary("nakd"))
             .current_dir(folder)
-            .args(["site.nak", "--key", "publisher.key", "--port", port])
+            .args(["site.nak", "--key", "publisher.key", "--port", "0"])
             .args(["--upstream", &format!("127.0.0.1:{upstream}")])
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -102,21 +102,15 @@ the home ![a picture](<../my picture.webp>)
     fs::copy(PICTURE, pages.join("my picture.webp")).unwrap();
     fs::write(folder.path.join("publisher.key"), PUBLISHER_SEED).unwrap();
 
-    let build = Command::new(env!("CARGO"))
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args([
-            "build",
-            "--offline",
-            "-p",
-            "nak-pack",
-            "-p",
-            "nakd",
-            "--target-dir",
-            TARGET,
-        ])
-        .env("CARGO_PROFILE_DEV_DEBUG", "0")
-        .status();
-    assert!(build.unwrap().success());
+    // One build for each, since a build of both picks other features of their crates and `nak-pack` builds again
+    for package in ["nak-pack", "nakd"] {
+        let build = Command::new(env!("CARGO"))
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args(["build", "--offline", "-p", package, "--target-dir", TARGET])
+            .env("CARGO_PROFILE_DEV_DEBUG", "0")
+            .status();
+        assert!(build.unwrap().success(), "the build of {package} failed");
+    }
     let pack = |flags: &[&str]| {
         let output = Command::new(find_binary("nak-pack"))
             .current_dir(&folder.path)
@@ -131,14 +125,11 @@ the home ![a picture](<../my picture.webp>)
     let warnings: Vec<&str> = (report.lines().filter(|line| line.starts_with("warning: ")))
         .filter_map(|line| Some(line.split_once("guide/home.md")?.1))
         .collect();
-    assert_eq!(
-        warnings,
-        [
-            ":11: `../../gone.rs` is missing or not allowed",
-            ":9: lost.md does not exist",
-            ":13: gone.md does not exist"
-        ]
-    );
+    let places = [":11: `../../gone.rs` ", ":9: lost.md ", ":13: gone.md "];
+    assert_eq!(warnings.len(), places.len(), "{report}");
+    for (warning, place) in warnings.iter().zip(places) {
+        assert!(warning.starts_with(place), "{warning}");
+    }
     let packed = fs::read(folder.path.join("site.nak")).unwrap();
     let holds = |text: &str| packed.windows(text.len()).any(|bytes| bytes == text.as_bytes());
     assert!(holds("let two = 2;") && !holds("let hidden"));
@@ -148,7 +139,7 @@ the home ![a picture](<../my picture.webp>)
         Ok(Reply::text(format!("# Posts\n\npage **{page}**")))
     });
     let backend = Server::start_backend(&BackendOptions::new("127.0.0.1:0"), router).unwrap();
-    let nakd = Nakd::start(&folder.path, backend.port(), "0");
+    let nakd = Nakd::start(&folder.path, backend.port());
     let draw = |route: &str| folder.draw(&format!("{}{route}", nakd.origin));
 
     let Some(disk) = folder.draw("site.nak") else {
@@ -184,11 +175,13 @@ the home ![a picture](<../my picture.webp>)
 
     fs::write(pages.join("guide/home.md"), "the second home").unwrap();
     pack(&["--app-version", "2"]);
-    let origin = nakd.origin.clone();
-    let (_, port) = origin.rsplit_once(':').unwrap();
     drop(nakd);
-    let _nakd = Nakd::start(&folder.path, backend.port(), port);
-    let page = folder.draw(&format!("{origin}/")).unwrap().unwrap().text;
+    let nakd = Nakd::start(&folder.path, backend.port());
+    let page = folder
+        .draw(&format!("{}/?{}", nakd.origin, nakd.key))
+        .unwrap()
+        .unwrap()
+        .text;
     assert!(page.contains("the second home"), "{page}");
 }
 

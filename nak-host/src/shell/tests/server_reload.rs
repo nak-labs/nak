@@ -21,6 +21,8 @@ fn a_server_that_reloads_between_an_image_and_its_index_gives_the_new_app_and_a_
     let server = LocalServer::start(&dir.path, &TEST_KEY);
     let remote = RemoteAddress::parse(&server.format_link("/", None)).unwrap();
     let mut shell = Shell::open_remote(remote, None);
+    // A stopped clock, since the first frame of the app waits 100 ms at most for its note
+    shell.started = Instant::now() + CLOCK_MARGIN;
     let (handed, loads) = mpsc::channel();
     let received = mem::replace(&mut shell.loads, loads);
     let mut buffers = FrameBuffers::new();
@@ -95,9 +97,4 @@ fn write_build(folder: &Path, serial: usize) {
     let packed = nak_pack::pack_with_options(&read_guest_elf("indexed_assets"), &TEST_KEY, options).unwrap();
     fs::write(folder.join("index.nak"), &packed.image).unwrap();
     fs::write(folder.join("index.nakidx"), &index).unwrap();
-}
-
-fn has_text(shell: &Shell, text: &str) -> bool {
-    let solver = shell.view(0).solver();
-    (0..solver.elements().len()).any(|index| solver.element_text(index) == text)
 }

@@ -1189,9 +1189,10 @@ fn hostile_tables_solve_without_panicking() {
     assert!(solved > HOSTILE_FRAMES / 3, "{solved}");
 }
 
-// Catches quadratic walks across columns per cell, tables per row, or nested table chains.
+// Catches recursion over nested tables, which overflows the stack, a column of a long row below its widest word, and a
+// table left out of the list of its frame.
 #[test]
-fn a_long_row_deep_tables_and_many_tables_solve_in_one_walk() {
+fn a_long_row_deep_tables_and_many_tables_solve() {
     let mut solver = LayoutSolver::new();
     let cell = Style::new().font_size(8);
     let mut ui = solver.begin_host_frame(0);

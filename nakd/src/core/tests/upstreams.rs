@@ -98,14 +98,13 @@ fn a_path_that_fails_the_route_check_of_the_client_closes_the_connection_before_
         (b"", b"/feed#x"),
     ];
     for transport in [Transport::Quic, Transport::Tcp] {
+        let mut harness = Harness::with_statics(&["hello:/api=127.0.0.1:9001", "127.0.0.1:9002"], &["/photos"]);
         for (slug, path) in rows {
-            let mut harness = Harness::with_statics(&["hello:/api=127.0.0.1:9001", "127.0.0.1:9002"], &["/photos"]);
             let request = build_request(WIRE_OP_QUERY, slug, path, b"", 0);
             let row = format!("{transport:?} {slug:?} {}", String::from_utf8_lossy(path));
             assert_eq!(harness.ask(transport, &request), Reply::Closed, "{row}");
             assert_eq!(harness.core.jobs.upstreams.next_id, 0, "{row}");
         }
-        let mut harness = Harness::new();
         assert_eq!(
             harness.ask(transport, &build_open(b"/hello#frag", 0)),
             Reply::Closed,
@@ -2401,11 +2400,11 @@ impl Client {
                     let Seen::Open(bytes) = entry else {
                         continue;
                     };
-                    *entry = match step {
-                        Ok(payload) => Seen::Open([mem::take(bytes), payload].concat()),
-                        Err(None) => Seen::Done(mem::take(bytes)),
-                        Err(Some(code)) => Seen::Reset(mem::take(bytes), code),
-                    };
+                    match step {
+                        Ok(payload) => bytes.extend_from_slice(&payload),
+                        Err(None) => *entry = Seen::Done(mem::take(bytes)),
+                        Err(Some(code)) => *entry = Seen::Reset(mem::take(bytes), code),
+                    }
                 }
                 client.link.mux().active_streams() as u64
             }

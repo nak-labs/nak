@@ -1781,19 +1781,19 @@ mod tests {
         let budget = GLYPH_TABLE_BYTES + GLYPH_BLOCK_BYTES;
         let fallback = Rc::new(RefCell::new(FallbackState::new(create_empty_system())));
         let mut cache = GlyphCache::new(GLYPH_PAGE_BYTES, budget, fallback);
-        let [mut flips, mut missing] = [0, 0];
-        for frame in 0..20 {
+        let frames = 20;
+        let mut flips = 0;
+        for frame in 0..frames {
             cache.start_frame(frame, None);
             for px in 10..20 {
                 let epoch = cache.epoch();
-                let glyph = cache.find_glyph('α', px, 0);
+                cache.find_glyph('α', px, 0);
                 assert!(
                     cache.table_bytes <= budget,
                     "{} bytes at frame {frame}",
                     cache.table_bytes
                 );
-                flips += usize::from(cache.epoch() != epoch);
-                missing += usize::from(glyph.is_none());
+                flips += u64::from(cache.epoch() != epoch);
             }
             assert!(cache.has_missing_glyphs());
             let epoch = cache.epoch();
@@ -1802,7 +1802,7 @@ mod tests {
             assert_eq!(cache.epoch(), epoch);
             assert!(cache.table_bytes <= budget);
         }
-        assert_eq!([flips, missing], [10, 175]);
+        assert_eq!(flips, frames / FLIP_FRAME_DISTANCE);
     }
 
     // Catches a flip that rewrites a page a frame in flight still reads, a glyph placed past the live page or outside its

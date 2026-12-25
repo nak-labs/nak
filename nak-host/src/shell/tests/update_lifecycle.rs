@@ -660,7 +660,9 @@ fn check_now(shell: &mut Shell) {
 }
 
 fn wait_for_jobs(shell: &mut Shell) {
+    let started = Instant::now();
     while shell.updater.is_busy() {
+        assert!(started.elapsed() < LOAD_WAIT, "the updater answers");
         if !shell.receive_updater_replies() {
             thread::sleep(Duration::from_millis(1));
         }

@@ -774,13 +774,12 @@ mod tests {
             .filter_map(|path| {
                 let image = fs::read(path).unwrap();
                 let nak = verify_nak(&image).unwrap();
-                let interpreted = run_engine(&nak, RISCV_TEST_FUEL, Cpu::call);
+                let mut runner = EngineRunner::new(&nak);
+                let interpreted = runner.run(RISCV_TEST_FUEL, Cpu::call);
                 #[cfg(all(target_arch = "x86_64", not(miri)))]
                 {
                     let native = crate::sandbox::jit::NativeCode::new(&nak).unwrap();
-                    let jit = run_engine(&nak, RISCV_TEST_FUEL, |cpu, mem, a0, fuel| {
-                        native.call(cpu, mem, a0, fuel)
-                    });
+                    let jit = runner.run(RISCV_TEST_FUEL, |cpu, mem, a0, fuel| native.call(cpu, mem, a0, fuel));
                     if jit != interpreted {
                         return Some(format!(
                             "{}: the JIT ended with {:?} at TESTNUM {} and the interpreter with {:?} at TESTNUM {}",

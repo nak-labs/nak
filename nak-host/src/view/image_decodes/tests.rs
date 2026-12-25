@@ -496,6 +496,30 @@ fn new_pictures_ahead_of_old_ones_move_the_old_ones_to_smaller_levels_drawn_from
     }
 }
 
+// Catches a picture whose box grows that draws an empty box until the level it needs decodes, though the table has a
+// complete smaller image of it, and a smaller image that stays in the box once the larger level has come.
+#[test]
+fn a_picture_whose_box_grows_draws_its_smaller_image_until_its_level_arrives() {
+    let side = 64;
+    let png = encode_png([side; 2], &[90; 64 * 64 * 4]);
+    let mut frames = PictureFrames::new(TestArena::new());
+    let heap = frames.arena.layout.heap_offset;
+    frames.arena.write_bytes(heap, &png);
+    let show = |box_side: u16| {
+        let picture = UiElement {
+            width: box_side,
+            height: box_side,
+            ..build_encoded_picture(heap, &png)
+        };
+        [build_column_root(), picture]
+    };
+    let (small, _) = frames.run(&show(side / 2));
+    assert_eq!(frames.place_once(&show(side)), [0]);
+    assert_eq!(frames.image_decodes.slots, small);
+    let (whole, _) = frames.run(&show(side));
+    assert!(whole != small && whole != [IMAGE_SLOT_NONE & SLOT_BITS]);
+}
+
 // Catches a picture that counts its target level while a larger image of it uploads, so the next one decodes again.
 #[test]
 fn a_picture_counts_the_larger_image_it_still_uploads_against_the_share() {

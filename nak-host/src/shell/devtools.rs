@@ -1292,6 +1292,7 @@ mod tests {
     // and with the longest valid ranges.
     #[test]
     fn every_devtools_tab_fits_inside_the_panel_at_14_px() {
+        let mut fonts = HostFonts::with_empty_system();
         let key = "8f".repeat(32);
         let remote = |link: &str| GuestAddress::Remote(RemoteAddress::parse(link).unwrap());
         let slowest = LoadTimings {
@@ -1318,7 +1319,7 @@ mod tests {
         let link = format!("nak://127.0.0.1:65535/hello?nak-key={key}");
         let net = build_idle_client();
         let loading = View::open_remote(RemoteAddress::parse(&link).unwrap(), &net, &mut build_memory_pins());
-        assert_tabs_fit(loading);
+        assert_tabs_fit(loading, &mut fonts);
         let mut failed = View::open_remote(RemoteAddress::parse(&link).unwrap(), &net, &mut build_memory_pins());
         failed.complete_load(
             Err(LoadError::Connect(
@@ -1328,7 +1329,7 @@ mod tests {
             &mut build_memory_pins(),
             false,
         );
-        assert_tabs_fit(failed);
+        assert_tabs_fit(failed, &mut fonts);
         for (address, remote_load) in guests {
             let image = counted_loop_image(1);
             let key_status = match &address {
@@ -1341,7 +1342,7 @@ mod tests {
             let created = create_test_instance(&image, None, 12.3);
             let mut guest = View::new(address, image, created, remote_load, key_status);
             guest.fill_test_request_log();
-            assert_tabs_fit(guest);
+            assert_tabs_fit(guest, &mut fonts);
         }
         let root = UiElement {
             parent_index: u32::MAX,
@@ -1359,7 +1360,7 @@ mod tests {
         };
         ranged.render(at_the_ranges, &mut FrameTimings::default());
         assert_eq!(ranged.solver().valid_ranges(), longest_ranges);
-        assert_tabs_fit(ranged);
+        assert_tabs_fit(ranged, &mut fonts);
     }
 
     // Catches a window that shows numbers from before a pause, hides sparse frames, averages over frames of another
@@ -1426,6 +1427,7 @@ mod tests {
     // on another width than the bar
     #[test]
     fn the_panel_takes_the_width_of_its_drag_inside_the_window_and_the_gauge_follows() {
+        let mut fonts = HostFonts::with_empty_system();
         let rest = ScrollStates::default();
         let image = counted_loop_image(1);
         let address = GuestAddress::file(PathBuf::from("guests/hello.nak"));
@@ -1457,11 +1459,11 @@ mod tests {
                     size,
                     0,
                     DEFAULT_ZOOM_PCT,
-                    &mut HostFonts::new().metrics,
+                    &mut fonts.metrics,
                     DEFAULT_SCALE_PERMILLE,
                 )
             });
-            solver.solve(window, &rest, -1, -1, 0, None, None, &mut HostFonts::new(), &mut []);
+            solver.solve(window, &rest, -1, -1, 0, None, None, &mut fonts, &mut []);
             let [panel, tabs] = find_panel_and_tabs(&solver);
             let expected_w = i32::from(dragged_w).clamp(tabs.w + 2 * padding, window_w - 2 * body);
             assert_eq!(panel.w, expected_w, "window {window_w}, drag {dragged_w}");
@@ -1479,7 +1481,7 @@ mod tests {
             let mut ui = solver.begin_host_frame(0);
             let column = Style::new().col().w(bar.w as u16);
             ui.container(column, |ui| write_frame_gauge(ui, 300, 250, 1000));
-            solver.solve(window, &rest, -1, -1, 0, None, None, &mut HostFonts::new(), &mut []);
+            solver.solve(window, &rest, -1, -1, 0, None, None, &mut fonts, &mut []);
             let [element_part, free_part, tail_part] = [2, 3, 4].map(|part| solver.node_rect(part).w);
             assert_eq!(element_part, bar.w * 300 / 1000, "window {window_w}");
             assert_eq!(element_part + tail_part, bar.w * 550 / 1000, "window {window_w}");
@@ -1509,7 +1511,7 @@ mod tests {
         let created = create_test_instance(&image, None, 0.0);
         let mut tab = Tab::new(0, View::new(address, image, created, None, KeyStatus::File));
         let pane = ClipRect::from_viewport(801, 38, 500, 400);
-        let mut fonts = HostFonts::new();
+        let mut fonts = HostFonts::with_empty_system();
         let scaled = FrameContext {
             scale_permille: 1250,
             ..FrameContext::default()
@@ -1576,7 +1578,7 @@ mod tests {
         assert!((fps - expected).abs() < 1e-6, "fps {fps}, expected {expected}");
     }
 
-    fn assert_tabs_fit(mut guest: View) {
+    fn assert_tabs_fit(mut guest: View, fonts: &mut HostFonts) {
         let long_line = |index: usize| format!("line {index} {}", "of the Console ".repeat(20));
         for index in 0..=CONSOLE_LINES {
             guest.console_mut().push_host(&long_line(index));
@@ -1588,7 +1590,7 @@ mod tests {
         let page = &mut tab.views[1];
         page.render(FrameContext::default(), &mut FrameTimings::default());
         let page_rect = ClipRect::from_viewport(0, 0, 600, 400);
-        page.solve(page_rect, -1, -1, &mut HostFonts::new(), &mut []);
+        page.solve(page_rect, -1, -1, fonts, &mut []);
         tab.active_view = 0;
         let inspected = Some(InspectedElement {
             serial: 0,
@@ -1628,7 +1630,6 @@ mod tests {
             let mut ui = solver.begin_host_frame(0);
             let layer = Style::new().col().expand_w().expand_h().pad(BODY_PADDING);
             ui.container(layer, |ui| {
-                let metrics = &mut HostFonts::new().metrics;
                 write_devtools(
                     ui,
                     &devtools,
@@ -1638,11 +1639,11 @@ mod tests {
                     shown,
                     0,
                     DEFAULT_ZOOM_PCT,
-                    metrics,
+                    &mut fonts.metrics,
                     DEFAULT_SCALE_PERMILLE,
                 );
             });
-            solver.solve(window, &rest, -1, -1, 0, None, None, &mut HostFonts::new(), &mut []);
+            solver.solve(window, &rest, -1, -1, 0, None, None, fonts, &mut []);
             let [panel, tabs] = find_panel_and_tabs(&solver);
             let padding = i32::from(DEVTOOLS_PADDING);
             assert!(tabs.w + 2 * padding <= panel.w);
@@ -1713,13 +1714,18 @@ mod tests {
             .expect("the panel shows its rows")
     }
 
-    fn find_pitch(scale_permille: u16) -> i32 {
-        let line_h = find_line_height(&mut HostFonts::new().metrics, scale_permille);
+    fn find_pitch(scale_permille: u16, fonts: &mut HostFonts) -> i32 {
+        let line_h = find_line_height(&mut fonts.metrics, scale_permille);
         line_h + to_device_px(DEVTOOLS_ROW_GAP.into(), scale_permille) as i32
     }
 
-    fn solve_devtools(devtools: &DevTools, tab: &Tab, inspected: Option<InspectedElement>) -> LayoutSolver {
-        solve_devtools_at(devtools, tab, inspected, DEFAULT_SCALE_PERMILLE)
+    fn solve_devtools(
+        devtools: &DevTools,
+        tab: &Tab,
+        inspected: Option<InspectedElement>,
+        fonts: &mut HostFonts,
+    ) -> LayoutSolver {
+        solve_devtools_at(devtools, tab, inspected, DEFAULT_SCALE_PERMILLE, fonts)
     }
 
     fn solve_devtools_at(
@@ -1727,6 +1733,7 @@ mod tests {
         tab: &Tab,
         inspected: Option<InspectedElement>,
         scale_permille: u16,
+        fonts: &mut HostFonts,
     ) -> LayoutSolver {
         let window = ClipRect::from_viewport(0, 0, 1280, 800);
         let size = devtools.calculate_shown_size(window, scale_permille);
@@ -1735,7 +1742,6 @@ mod tests {
         let mut ui = solver.begin_host_frame(0);
         let layer = Style::new().col().expand_w().expand_h().pad(BODY_PADDING);
         ui.container(layer, |ui| {
-            let metrics = &mut HostFonts::new().metrics;
             write_devtools(
                 ui,
                 devtools,
@@ -1745,21 +1751,11 @@ mod tests {
                 size,
                 0,
                 DEFAULT_ZOOM_PCT,
-                metrics,
+                &mut fonts.metrics,
                 scale_permille,
             );
         });
-        solver.solve(
-            window,
-            &ScrollStates::default(),
-            -1,
-            -1,
-            0,
-            None,
-            None,
-            &mut HostFonts::new(),
-            &mut [],
-        );
+        solver.solve(window, &ScrollStates::default(), -1, -1, 0, None, None, fonts, &mut []);
         solver
     }
 
@@ -1768,6 +1764,7 @@ mod tests {
     // rows that leaves an empty band under the lines at 125 and 150 %
     #[test]
     fn a_console_of_one_row_lines_fills_the_height_of_the_panel_without_passing_it() {
+        let mut fonts = HostFonts::with_empty_system();
         let image = counted_loop_image(1);
         let created = create_test_instance(&image, None, 0.0);
         let address = GuestAddress::file(PathBuf::from("guests/hello.nak"));
@@ -1780,10 +1777,10 @@ mod tests {
         let mut devtools = DevTools::new();
         devtools.tab = DevToolsTab::Console;
         for scale_permille in [DEFAULT_SCALE_PERMILLE, 1250, 1500] {
-            let pitch = find_pitch(scale_permille);
+            let pitch = find_pitch(scale_permille, &mut fonts);
             for height in [DEVTOOLS_MIN_SIZE[1], 600, 620] {
                 devtools.size = [DEVTOOLS_MIN_SIZE[0], height];
-                let solver = solve_devtools_at(&devtools, &tab, None, scale_permille);
+                let solver = solve_devtools_at(&devtools, &tab, None, scale_permille, &mut fonts);
                 let [panel, _] = find_panel_and_tabs(&solver);
                 let bottom = find_rows_bottom(&solver);
                 let floor = panel.y + panel.h - to_device_px(DEVTOOLS_PADDING.into(), scale_permille) as i32;
@@ -1796,6 +1793,7 @@ mod tests {
     // Catches a table of requests that keeps its ten rows of the least height in a taller panel
     #[test]
     fn a_taller_panel_shows_a_request_more_for_each_row_it_gains() {
+        let mut fonts = HostFonts::with_empty_system();
         let image = counted_loop_image(1);
         let created = create_test_instance(&image, None, 0.0);
         let address = GuestAddress::file(PathBuf::from("guests/hello.nak"));
@@ -1804,10 +1802,10 @@ mod tests {
         let tab = Tab::new(0, view);
         let mut devtools = DevTools::new();
         devtools.tab = DevToolsTab::Network;
-        let pitch = find_pitch(DEFAULT_SCALE_PERMILLE) as u16;
+        let pitch = find_pitch(DEFAULT_SCALE_PERMILLE, &mut fonts) as u16;
         let shown = [0, 5].map(|rows| {
             devtools.size = [DEVTOOLS_MIN_SIZE[0], DEVTOOLS_MIN_SIZE[1] + rows * pitch];
-            let solver = solve_devtools(&devtools, &tab, None);
+            let solver = solve_devtools(&devtools, &tab, None, &mut fonts);
             let keys = ["QUERY", "ACTION", "STREAM", "PICTURE"];
             (0..solver.elements().len())
                 .filter(|&index| keys.contains(&solver.element_text(index)))
@@ -1818,6 +1816,7 @@ mod tests {
 
     #[test]
     fn the_size_and_time_columns_of_a_request_hold_their_place_while_a_stream_grows() {
+        let mut fonts = HostFonts::with_empty_system();
         let columns = [(999, "999 B"), (76_949, "75.1 KB")].map(|(bytes, size)| {
             let image = counted_loop_image(1);
             let created = create_test_instance(&image, None, 0.0);
@@ -1827,7 +1826,7 @@ mod tests {
             let tab = Tab::new(0, view);
             let mut devtools = DevTools::new();
             devtools.tab = DevToolsTab::Network;
-            let solver = solve_devtools(&devtools, &tab, None);
+            let solver = solve_devtools(&devtools, &tab, None, &mut fonts);
             let size_index = (0..solver.count_solved_nodes())
                 .find(|&index| solver.element_text(index) == size)
                 .unwrap_or_else(|| panic!("the request row shows {size}"));
@@ -1848,6 +1847,7 @@ mod tests {
     // a pane other than the active one on the other tabs, and an empty title that drops the tabs by its line
     #[test]
     fn the_title_row_names_the_app_of_the_pane_each_tab_reads() {
+        let mut fonts = HostFonts::with_empty_system();
         let image = counted_loop_image(1);
         let created = create_test_instance(&image, None, 0.0);
         let address = GuestAddress::file(PathBuf::from("guests/hello.nak"));
@@ -1856,7 +1856,7 @@ mod tests {
         let page = &mut tab.views[1];
         page.render(FrameContext::default(), &mut FrameTimings::default());
         let page_rect = ClipRect::from_viewport(0, 0, 600, 400);
-        page.solve(page_rect, -1, -1, &mut HostFonts::new(), &mut []);
+        page.solve(page_rect, -1, -1, &mut fonts, &mut []);
         tab.active_view = 0;
         let [active, pointed] = [0, 1].map(|index| tab.views[index].format_title().into_owned());
         assert_ne!(active, pointed);
@@ -1869,7 +1869,7 @@ mod tests {
         let mut tab_rows = Vec::new();
         for devtools_tab in DEVTOOLS_TABS {
             devtools.tab = devtools_tab;
-            let solver = solve_devtools(&devtools, &tab, inspected);
+            let solver = solve_devtools(&devtools, &tab, inspected, &mut fonts);
             let [expected, other] = if devtools_tab == DevToolsTab::Elements {
                 [&pointed, &active]
             } else {
@@ -1884,7 +1884,7 @@ mod tests {
             tab_rows.push(find_panel_and_tabs(&solver)[1]);
         }
         devtools.tab = DevToolsTab::Elements;
-        let unpointed = solve_devtools(&devtools, &tab, None);
+        let unpointed = solve_devtools(&devtools, &tab, None, &mut fonts);
         tab_rows.push(find_panel_and_tabs(&unpointed)[1]);
         assert!(tab_rows.windows(2).all(|pair| pair[0] == pair[1]), "{tab_rows:?}");
     }
@@ -1893,6 +1893,7 @@ mod tests {
     // or a repeat raises a count, and two messages in a row with one background
     #[test]
     fn each_message_of_the_console_keeps_its_stripe_while_newer_lines_push_it_up() {
+        let mut fonts = HostFonts::with_empty_system();
         let image = counted_loop_image(1);
         let created = create_test_instance(&image, None, 0.0);
         let address = GuestAddress::file(PathBuf::from("guests/hello.nak"));
@@ -1903,8 +1904,8 @@ mod tests {
         }
         let mut devtools = DevTools::new();
         devtools.tab = DevToolsTab::Console;
-        let read_stripes = |tab: &Tab| {
-            let solver = solve_devtools(&devtools, tab, None);
+        let mut read_stripes = |tab: &Tab| {
+            let solver = solve_devtools(&devtools, tab, None, &mut fonts);
             (0..solver.elements().len())
                 .filter(|&index| solver.element_text(index).starts_with("line "))
                 .map(|index| {

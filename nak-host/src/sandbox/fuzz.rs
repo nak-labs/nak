@@ -94,14 +94,15 @@ pub(crate) fn compare_engines(data: &[u8]) {
     let Ok(native) = NativeCode::build(&nak, move |_| ranking) else {
         return;
     };
-    let interpreted = run_engine(&nak, ENGINE_FUEL, Cpu::call);
+    let mut runner = EngineRunner::new(&nak);
+    let interpreted = runner.run(ENGINE_FUEL, Cpu::call);
     let boundary = match interpreted.result {
         Ok(executed) => executed,
         Err(GuestFault {
             trap: SandboxTrap::OutOfFuel { .. },
             ..
         }) => ENGINE_FUEL,
-        Err(_) => find_trap_fuel(&nak),
+        Err(_) => find_trap_fuel(&mut runner),
     };
     let mut fuels = vec![
         0,
@@ -114,9 +115,9 @@ pub(crate) fn compare_engines(data: &[u8]) {
     fuels.sort_unstable();
     fuels.dedup();
     for fuel in fuels {
-        let expected = (fuel != ENGINE_FUEL).then(|| run_engine(&nak, fuel, Cpu::call));
+        let expected = (fuel != ENGINE_FUEL).then(|| runner.run(fuel, Cpu::call));
         assert_eq!(
-            run_engine(&nak, fuel, |cpu, mem, a0, fuel| native.call(cpu, mem, a0, fuel)),
+            runner.run(fuel, |cpu, mem, a0, fuel| native.call(cpu, mem, a0, fuel)),
             *expected.as_ref().unwrap_or(&interpreted),
             "fuel {fuel}"
         );
@@ -124,7 +125,7 @@ pub(crate) fn compare_engines(data: &[u8]) {
     let slice = 1 + random.draw_below(MAX_SAMPLE_SLICE);
     let stop_after = random.draw_below(MAX_SAMPLE_STOPS);
     let mut taken = 0;
-    let sampled = run_engine(&nak, ENGINE_FUEL, |cpu, mem, a0, fuel| {
+    let sampled = runner.run(ENGINE_FUEL, |cpu, mem, a0, fuel| {
         let mut slice_remaining = slice;
         native.call_sampled(cpu, mem, a0, fuel, slice, &mut slice_remaining, |_, _, _| {
             taken += 1;
@@ -194,11 +195,11 @@ pub(crate) fn play_mmu(data: &[u8]) {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn find_trap_fuel(nak: &VerifiedNak<'_>) -> u32 {
+fn find_trap_fuel(runner: &mut EngineRunner<'_>) -> u32 {
     let fuels: Vec<u32> = (0..=ENGINE_FUEL).collect();
     fuels.partition_point(|&fuel| {
         matches!(
-            run_engine(nak, fuel, Cpu::call).result,
+            runner.run(fuel, Cpu::call).result,
             Err(GuestFault {
                 trap: SandboxTrap::OutOfFuel { .. },
                 ..

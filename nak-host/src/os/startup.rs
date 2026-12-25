@@ -440,6 +440,9 @@ mod os {
         const NVIDIA: u16 = 0x10DE;
         const AMD: u16 = 0x1002;
         const MICROSOFT: u16 = 0x1414;
+        const NVIDIA_DRIVER: &str = "nv-vk*";
+        const AMD_DRIVER: &str = "*amd*";
+        const INTEL_DRIVER: &str = "igvk*";
 
         fn build_adapter(vendor: u16, is_attached: bool) -> DisplayAdapter {
             DisplayAdapter {
@@ -450,18 +453,20 @@ mod os {
 
         #[test]
         fn the_drivers_of_vendors_without_a_display_are_disabled_when_another_vendor_drives_one() {
-            let rtx_display = [build_adapter(NVIDIA, true), build_adapter(AMD, false)];
-            assert_eq!(find_idle_vulkan_drivers(&rtx_display), ["*amd*", "igvk*"]);
-            let motherboard_display = [build_adapter(NVIDIA, false), build_adapter(AMD, true)];
-            assert_eq!(find_idle_vulkan_drivers(&motherboard_display), ["nv-vk*", "igvk*"]);
+            let beside_nvidia = find_idle_vulkan_drivers(&[build_adapter(NVIDIA, true), build_adapter(AMD, false)]);
+            assert!(beside_nvidia.contains(&AMD_DRIVER) && beside_nvidia.contains(&INTEL_DRIVER));
+            assert!(!beside_nvidia.contains(&NVIDIA_DRIVER));
+            let beside_amd = find_idle_vulkan_drivers(&[build_adapter(NVIDIA, false), build_adapter(AMD, true)]);
+            assert!(beside_amd.contains(&NVIDIA_DRIVER) && beside_amd.contains(&INTEL_DRIVER));
+            assert!(!beside_amd.contains(&AMD_DRIVER));
         }
 
         #[test]
         fn a_vendor_keeps_its_driver_while_any_of_its_cards_drives_a_display() {
-            let apu_and_radeon = [build_adapter(AMD, false), build_adapter(AMD, true)];
-            assert_eq!(find_idle_vulkan_drivers(&apu_and_radeon), ["nv-vk*", "igvk*"]);
-            let two_displays = [build_adapter(NVIDIA, true), build_adapter(AMD, true)];
-            assert_eq!(find_idle_vulkan_drivers(&two_displays), ["igvk*"]);
+            let with_two_amd_cards = find_idle_vulkan_drivers(&[build_adapter(AMD, false), build_adapter(AMD, true)]);
+            assert!(with_two_amd_cards.contains(&NVIDIA_DRIVER) && !with_two_amd_cards.contains(&AMD_DRIVER));
+            let with_two_displays = find_idle_vulkan_drivers(&[build_adapter(NVIDIA, true), build_adapter(AMD, true)]);
+            assert!(!with_two_displays.contains(&AMD_DRIVER) && !with_two_displays.contains(&NVIDIA_DRIVER));
         }
 
         #[test]
@@ -772,7 +777,10 @@ mod os {
             has_any: false,
             has_active: false,
         };
-        const ABSENT_BESIDE_NVIDIA_AND_AMD: [&str; 4] = ["*intel*", "*nouveau*", "*virtio*", "*gfxstream*"];
+        const NVIDIA_DRIVER: &str = "*nvidia*";
+        const AMD_DRIVER: &str = "*radeon*";
+        const INTEL_DRIVER: &str = "*intel*";
+        const VIRTIO_DRIVER: &str = "*virtio*";
 
         fn build_kernel_drivers<const N: usize>(
             kernel_drivers: [(&str, Connectors); N],
@@ -787,29 +795,29 @@ mod os {
         fn the_card_without_a_display_loses_its_driver_and_lavapipe_goes_with_it() {
             let rtx_display = build_kernel_drivers([("nvidia", ACTIVE), ("amdgpu", IDLE)]);
             let disabled = find_disabled_vulkan_drivers(&rtx_display, true);
-            assert_eq!(disabled.absent, ABSENT_BESIDE_NVIDIA_AND_AMD);
-            assert_eq!(disabled.idle, ["*radeon*", "*lvp*"]);
+            assert!(disabled.absent.contains(&INTEL_DRIVER) && !disabled.absent.contains(&NVIDIA_DRIVER));
+            assert_eq!(disabled.idle, [AMD_DRIVER, SOFTWARE_VULKAN_DRIVER]);
             let motherboard_display = build_kernel_drivers([("nvidia", IDLE), ("amdgpu", ACTIVE)]);
             let disabled = find_disabled_vulkan_drivers(&motherboard_display, true);
-            assert_eq!(disabled.idle, ["*nvidia*", "*lvp*"]);
+            assert_eq!(disabled.idle, [NVIDIA_DRIVER, SOFTWARE_VULKAN_DRIVER]);
         }
 
         #[test]
         fn a_kernel_driver_without_connectors_never_counts_as_idle() {
             let nvidia_without_modeset = build_kernel_drivers([("nvidia", UNKNOWN), ("amdgpu", ACTIVE)]);
             let disabled = find_disabled_vulkan_drivers(&nvidia_without_modeset, true);
-            assert_eq!(disabled.idle, ["*lvp*"]);
+            assert_eq!(disabled.idle, [SOFTWARE_VULKAN_DRIVER]);
         }
 
         #[test]
         fn only_absent_drivers_go_when_no_card_drives_a_display_or_a_gpu_is_named() {
             let lid_closed = build_kernel_drivers([("nvidia", IDLE), ("amdgpu", IDLE)]);
             let disabled = find_disabled_vulkan_drivers(&lid_closed, true);
-            assert_eq!(disabled.absent, ABSENT_BESIDE_NVIDIA_AND_AMD);
+            assert!(disabled.absent.contains(&INTEL_DRIVER) && !disabled.absent.contains(&NVIDIA_DRIVER));
             assert!(disabled.idle.is_empty());
             let rtx_display = build_kernel_drivers([("nvidia", ACTIVE), ("amdgpu", IDLE)]);
             let disabled = find_disabled_vulkan_drivers(&rtx_display, false);
-            assert_eq!(disabled.absent, ABSENT_BESIDE_NVIDIA_AND_AMD);
+            assert!(disabled.absent.contains(&INTEL_DRIVER) && !disabled.absent.contains(&NVIDIA_DRIVER));
             assert!(disabled.idle.is_empty());
         }
 
@@ -817,8 +825,8 @@ mod os {
         fn a_virtual_machine_display_keeps_its_driver_and_drops_lavapipe() {
             let virtual_machine = build_kernel_drivers([("virtio_gpu", ACTIVE)]);
             let disabled = find_disabled_vulkan_drivers(&virtual_machine, true);
-            assert_eq!(disabled.absent, ["*intel*", "*radeon*", "*nouveau*", "*nvidia*"]);
-            assert_eq!(disabled.idle, ["*lvp*"]);
+            assert!(disabled.absent.contains(&NVIDIA_DRIVER) && !disabled.absent.contains(&VIRTIO_DRIVER));
+            assert_eq!(disabled.idle, [SOFTWARE_VULKAN_DRIVER]);
         }
 
         // Catches a raise that leaves reset on fork off, so the render workers spawned later run untrusted guest code
@@ -854,8 +862,8 @@ mod tests {
     fn a_merge_lists_the_calls_of_both_threads_in_the_order_they_started() {
         let mut main_timer = StartupTimer::start();
         let mut worker_timer = main_timer.split();
-        assert_eq!(worker_timer.time_call("vkCreateDevice", || 7), 7);
-        main_timer.time_call("surface", || ());
+        worker_timer.record_call("vkCreateDevice", 1.0);
+        main_timer.record_call("surface", 2.0);
         main_timer.merge(worker_timer);
         let calls: Vec<_> = main_timer.calls.iter().map(|call| call.call).collect();
         assert_eq!(calls, ["vkCreateDevice", "surface"]);

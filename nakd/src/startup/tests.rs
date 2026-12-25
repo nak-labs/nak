@@ -712,11 +712,12 @@ fn the_upstream_socket_count_sets_the_stream_share_and_the_share_of_an_ip() {
         let sizing = ServerSizing::calculate(&limits, 1, 2, 2, None, 0, 1, 0).unwrap();
         SharedLimits::new(limits, &sizing, NOW + 3600, NOW)
     };
-    let named = build_shared(Some(8192));
+    let count = 2 * DEFAULT_MAX_CONNECTIONS;
+    let named = build_shared(Some(count));
     let default = build_shared(None);
     assert_eq!(
         (named.max_upstream_sockets(), default.max_upstream_sockets()),
-        (8192, DEFAULT_MAX_CONNECTIONS)
+        (count, DEFAULT_MAX_CONNECTIONS)
     );
     assert_eq!(named.ip_upstream_cap(), 2 * default.ip_upstream_cap());
     let share = default.ip_upstream_cap() as u128;
@@ -730,7 +731,7 @@ fn the_upstream_socket_count_sets_the_stream_share_and_the_share_of_an_ip() {
     while let Ok(Some(slot)) = named.try_acquire_upstream_socket(None, true) {
         streams.push(slot);
     }
-    assert_eq!(streams.len(), 8192 - 8192 / 8, "the streams stop at seven eighths");
+    assert_eq!(streams.len(), count - count / 8, "the streams stop at seven eighths");
     assert!(
         matches!(named.try_acquire_upstream_socket(None, false), Ok(Some(_))),
         "a unary op takes the eighth kept for it"

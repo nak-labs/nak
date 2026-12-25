@@ -1489,42 +1489,46 @@ mod tests {
         assert!(app.take_paint(Some(size)));
     }
 
-    // Catches a sweep that starts before the settle time is over, a size asked for before 16 ms have passed or before
-    // a frame of the size asked for last was presented, a frame of another size taken for that frame, a refused size
+    // Catches a sweep that starts before the settle time is over, a size asked for before the interval has passed or
+    // before a frame of the size asked for last was presented, a frame of another size taken for that frame, a refused size
     // that stalls the run, the resizes of the settle time counted as drawn, a wake time that spins, and a size asked
     // for after the run ended.
     #[test]
-    fn the_run_settles_at_the_largest_size_then_asks_for_a_size_every_16_ms_once_the_last_was_presented() {
+    fn the_run_settles_at_the_largest_size_then_asks_for_a_size_at_each_interval_once_the_last_was_presented() {
+        const MS: Duration = Duration::from_millis(1);
         let start = Instant::now();
-        let at = |ms: u64| start + Duration::from_millis(ms);
+        let sweep_start = start + RESIZE_SETTLE_TIME;
+        let end = sweep_start + RESIZE_RUN_TIME;
         let sweep_size = |step| calculate_resize_size(step, u32::from(BAR_HEIGHT));
         let find_next_size = |run: &ResizeRun, now| run.find_next_size(now, u32::from(BAR_HEIGHT));
         let mut run = ResizeRun::new(start);
         let settle = find_next_size(&run, start);
         assert_eq!(settle, Some(sweep_size(0)));
         run.record_request(settle, start, 1);
-        assert_eq!(find_next_size(&run, at(40)), None);
-        assert_eq!(run.calculate_wake_time(at(40)), at(100));
-        assert_eq!(run.calculate_wake_time(at(150)), at(200));
+        let first_wake = start + RESIZE_AWAIT_WAKE;
+        assert_eq!(find_next_size(&run, first_wake - MS), None);
+        assert_eq!(run.calculate_wake_time(first_wake - MS), first_wake);
+        assert_eq!(run.calculate_wake_time(first_wake), first_wake + RESIZE_AWAIT_WAKE);
         run.record_presented(sweep_size(5));
-        assert_eq!(find_next_size(&run, at(40)), None);
+        assert_eq!(find_next_size(&run, first_wake), None);
         run.record_presented(sweep_size(0));
-        assert_eq!(find_next_size(&run, at(2_999)), None);
-        assert_eq!(run.calculate_wake_time(at(2_999)), at(3_000));
-        let first = find_next_size(&run, at(3_000));
+        assert_eq!(find_next_size(&run, sweep_start - MS), None);
+        assert_eq!(run.calculate_wake_time(sweep_start - MS), sweep_start);
+        let first = find_next_size(&run, sweep_start);
         assert_eq!(first, Some(sweep_size(1)));
-        run.record_request(first, at(3_000), 4);
+        run.record_request(first, sweep_start, 4);
         run.record_presented(sweep_size(1));
-        assert_eq!(find_next_size(&run, at(3_015)), None);
-        assert_eq!(run.calculate_wake_time(at(3_015)), at(3_016));
-        assert_eq!(find_next_size(&run, at(3_016)), Some(sweep_size(2)));
-        run.record_request(None, at(3_016), 5);
-        assert_eq!(find_next_size(&run, at(3_032)), Some(sweep_size(3)));
+        let second = sweep_start + RESIZE_INTERVAL;
+        assert_eq!(find_next_size(&run, second - MS), None);
+        assert_eq!(run.calculate_wake_time(second - MS), second);
+        assert_eq!(find_next_size(&run, second), Some(sweep_size(2)));
+        run.record_request(None, second, 5);
+        assert_eq!(find_next_size(&run, second + RESIZE_INTERVAL), Some(sweep_size(3)));
         assert_eq!(run.resizes_before, Some(4));
-        run.record_request(Some(sweep_size(3)), at(22_990), 5);
+        run.record_request(Some(sweep_size(3)), end - MS, 5);
         run.record_presented(sweep_size(3));
-        assert_eq!(run.calculate_wake_time(at(22_995)), at(23_000));
-        assert_eq!(find_next_size(&run, at(23_000)), None);
+        assert_eq!(run.calculate_wake_time(end - MS), end);
+        assert_eq!(find_next_size(&run, end), None);
     }
 
     // Catches a run that waits to its end for a size the window manager rounded to its scale, or for a size that the first

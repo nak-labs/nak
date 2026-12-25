@@ -33,7 +33,6 @@ mod reload;
 
 const ACCEPT_ERROR_CODE: i32 = 24;
 const CLIENT_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
-const POLL_ROUNDS: usize = 10;
 const WAIT_BOUND: Duration = Duration::from_secs(120);
 const PROMOTED_BODY_BYTES: usize = 3 * MUX_INITIAL_REQ_STREAM_CREDIT as usize;
 const BURST_CLIENTS: usize = DEFAULT_MAX_CONNECTIONS_PER_IP * 3 / 4;
@@ -46,8 +45,11 @@ fn an_accept_error_pauses_the_listener_counts_the_pause_and_drains_the_backlog_a
     let _first = std::net::TcpStream::connect(addr).unwrap();
     let _second = std::net::TcpStream::connect(addr).unwrap();
     let mut events = Events::with_capacity(16);
-    io_loop.poll.poll(&mut events, Some(Duration::from_secs(2))).unwrap();
-    assert!(events.iter().any(|event| event.token() == Token(FIRST_LISTENER)));
+    let waited_from = Instant::now();
+    while !events.iter().any(|event| event.token() == Token(FIRST_LISTENER)) {
+        assert!(waited_from.elapsed() < WAIT_BOUND, "the event of the listener arrives");
+        io_loop.poll.poll(&mut events, Some(WAIT_BOUND)).unwrap();
+    }
 
     let started = Instant::now();
     io_loop.accept_from(0, started, LINK_ACCEPT_BUDGET, |_| {
@@ -80,18 +82,24 @@ fn an_accept_error_pauses_the_listener_counts_the_pause_and_drains_the_backlog_a
         io_loop.find_next_deadline(started + RETRY_PAUSE),
         Some(started + RETRY_PAUSE)
     );
-    io_loop.drain_accepts(started + RETRY_PAUSE);
-    assert_eq!(io_loop.links.len(), 2);
+    // `connect` can return before its socket reaches the queue of the listener
+    while io_loop.links.len() < 2 {
+        assert!(started.elapsed() < WAIT_BOUND, "the backlog drains");
+        io_loop.enqueue_listener(0);
+        io_loop.drain_accepts(started + RETRY_PAUSE);
+    }
 
     // Per-turn accept budget stops before WouldBlock, re-queues the listener, and drains the rest next turn
     let _third = std::net::TcpStream::connect(addr).unwrap();
     let _fourth = std::net::TcpStream::connect(addr).unwrap();
     while io_loop.links.len() < 3 {
+        assert!(started.elapsed() < WAIT_BOUND, "the third socket arrives");
         if io_loop.accept_from(0, started + RETRY_PAUSE, 1, Listener::accept) {
             io_loop.enqueue_listener(0);
         }
     }
     while io_loop.links.len() < 4 {
+        assert!(started.elapsed() < WAIT_BOUND, "the fourth socket arrives");
         io_loop.enqueue_listener(0);
         assert_eq!(
             io_loop.find_next_deadline(started + RETRY_PAUSE),
@@ -134,17 +142,21 @@ fn a_tcp_burst_past_the_read_budget_yields_between_turns_and_rearms_socket_readi
 
     let mut peek_buf = vec![0u8; 2 * test_budget];
     while peek_link(&io_loop.links.values().next().unwrap().socket, &mut peek_buf) < 2 * test_budget {
+        assert!(now.elapsed() < WAIT_BOUND, "the burst arrives");
         thread::yield_now();
     }
 
     // First turn stops at `test_budget` before `WouldBlock` and leaves the link scheduled with a zero-duration poll deadline
-    step_io_loop_with_budget(&mut io_loop, &mut events, Instant::now(), test_budget);
-    assert_eq!(io_loop.ready_reads.len(), 1);
+    while io_loop.ready_reads.is_empty() {
+        assert!(now.elapsed() < WAIT_BOUND, "the loop reads the burst");
+        step_io_loop_with_budget(&mut io_loop, &mut events, Instant::now(), test_budget);
+    }
     let check_now = Instant::now();
     assert_eq!(io_loop.find_next_deadline(check_now), Some(check_now));
 
     // Subsequent turns drain the socket to `WouldBlock` and clear `ready_reads`
     while !io_loop.ready_reads.is_empty() {
+        assert!(now.elapsed() < WAIT_BOUND, "the turns drain the socket");
         while let Ok(len) = client_socket.read(&mut rx_buf) {
             if len == 0 {
                 break;
@@ -169,6 +181,7 @@ fn a_tcp_burst_past_the_read_budget_yields_between_turns_and_rearms_socket_readi
 
     let mut saw_fin = false;
     while !saw_fin {
+        assert!(now.elapsed() < WAIT_BOUND, "the fresh request gets its answer");
         step_io_loop_with_budget(&mut io_loop, &mut events, Instant::now(), STREAM_READ_BUDGET);
         let mut decoded = Vec::new();
         while let Ok(len) = client_socket.read(&mut rx_buf) {
@@ -337,7 +350,7 @@ fn a_real_server_dials_for_an_action_and_hands_the_idle_sockets_to_the_queries_t
         if sockets.len() == socket {
             let upstream = accept_within(&listener, WAIT_BOUND);
             // A request on another socket would leave this read waiting, so the row fails at the timeout
-            upstream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+            upstream.set_read_timeout(Some(WAIT_BOUND)).unwrap();
             sockets.push(upstream);
         }
         let upstream = &mut sockets[socket];
@@ -510,7 +523,7 @@ fn a_gateway_socket_reads_the_rest_of_a_body_promoted_from_its_gate_and_then_its
     let router_pool = start_router_pool(1).unwrap();
     let (mut io_loop, address) = start_backend_loop(router, router_pool.clone());
     let shared = io_loop.core.shared().clone();
-    let mut full = shared.charge_waiting(None, shared.rules().cap);
+    let mut full = shared.charge_waiting(None, shared.rules().cap - PROMOTED_BODY_BYTES);
     full.pass_gate();
     let body: Vec<u8> = (0..PROMOTED_BODY_BYTES).map(|index| index as u8).collect();
     let head = encode_request(&ForwardedHead {
@@ -532,7 +545,13 @@ fn a_gateway_socket_reads_the_rest_of_a_body_promoted_from_its_gate_and_then_its
         assert!(started.elapsed() < WAIT_BOUND, "the body parks at its gate");
         step_io_loop_with_budget(&mut io_loop, &mut events, Instant::now(), STREAM_READ_BUDGET);
     }
+    // The clock that the parked body starts wakes the loop too
+    while take_wake(&mut io_loop, &mut events) {}
     drop(full);
+    assert!(
+        take_wake(&mut io_loop, &mut events),
+        "the release of the memory wakes the loop whose body waits at its gate"
+    );
     assert_eq!(
         read_ok_reply(&mut io_loop, &mut events, &mut gateway),
         body,
@@ -558,20 +577,12 @@ fn a_gateway_socket_whose_head_breaks_the_upstream_protocol_reads_an_eof_and_lea
     gateway.set_read_timeout(Some(WAIT_BOUND)).unwrap();
     gateway.write_all(&build_open(b"/", 0)).unwrap();
     let mut events = Events::with_capacity(16);
-    let mut has_linked = false;
-    for _ in 0..POLL_ROUNDS {
-        io_loop.poll.poll(&mut events, Some(Duration::from_secs(2))).unwrap();
-        run_checked_turn(&mut io_loop, &events, Instant::now(), STREAM_READ_BUDGET);
-        has_linked |= !io_loop.links.is_empty();
-        if has_linked && io_loop.links.is_empty() {
-            break;
-        }
-    }
-    assert!(has_linked, "the loop accepts the socket of the gateway");
-    assert!(
-        io_loop.links.is_empty(),
-        "the loop deregisters the socket of a head that breaks the protocol"
-    );
+    step_loop_until(&mut io_loop, &mut events, "the loop accepts the socket", |io_loop| {
+        !io_loop.links.is_empty()
+    });
+    step_loop_until(&mut io_loop, &mut events, "a broken head ends its socket", |io_loop| {
+        io_loop.links.is_empty()
+    });
     let mut byte = [0u8; 1];
     assert_eq!(gateway.read(&mut byte).unwrap(), 0, "the gateway reads an EOF");
     close_links_and_check_counters(&mut io_loop, &mut events);
@@ -819,12 +830,13 @@ fn an_upstream_socket_idles_after_an_exact_body_serves_the_next_request_and_clos
         let mut request = Vec::new();
         while request.len() < 16 || request.len() < find_forwarded_len(&request) {
             guard();
-            step_io_loop_with_budget(&mut io_loop, &mut events, now, STREAM_READ_BUDGET);
             let mut buffer = [0u8; 1024];
             match upstream.read(&mut buffer) {
                 Ok(0) => panic!("nakd closed the upstream socket"),
                 Ok(len) => request.extend_from_slice(&buffer[..len]),
-                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    step_io_loop_with_budget(&mut io_loop, &mut events, now, STREAM_READ_BUDGET);
+                }
                 Err(error) => panic!("{error}"),
             }
         }
@@ -845,8 +857,10 @@ fn an_upstream_socket_idles_after_an_exact_body_serves_the_next_request_and_clos
                 .iter()
                 .any(|event| matches!(event, MuxEvent::Fin { stream_id } if *stream_id == stream));
         }
-        step_io_loop_with_budget(&mut io_loop, &mut events, now, STREAM_READ_BUDGET);
-        assert!(io_loop.upstream_links.is_empty());
+        while !io_loop.upstream_links.is_empty() {
+            guard();
+            step_io_loop_with_budget(&mut io_loop, &mut events, now, STREAM_READ_BUDGET);
+        }
         assert_eq!(io_loop.core.shared().upstream_sockets(), 0);
     }
     listener.set_nonblocking(true).unwrap();
@@ -1247,6 +1261,7 @@ fn start_test_loop(name: &str, upstreams: Vec<String>) -> (TempDir, TempDir, IoL
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), sockets.port);
     let poll = Poll::new().unwrap();
     let waker = Arc::new(Waker::new(poll.registry(), WAKER).unwrap());
+    configs.shared.register_wakers(vec![waker.clone()]);
     let disk_pool = start_disk_pool(site.static_files.clone(), sizing.disk_workers).unwrap();
     let router_pool = start_router_pool(0).unwrap();
     let io_loop = IoLoop::new(
@@ -1273,6 +1288,7 @@ fn start_backend_loop(router: Router, router_pool: Arc<WorkerPool<RouterJob>>) -
     let (mut workers, port) = bind_gateway_listeners(&listen, 1).unwrap();
     let poll = Poll::new().unwrap();
     let waker = Arc::new(Waker::new(poll.registry(), WAKER).unwrap());
+    configs.shared.register_wakers(vec![waker.clone()]);
     let disk_pool = start_idle_disk_pool().unwrap();
     let io_loop = IoLoop::new(
         poll,
@@ -1302,24 +1318,16 @@ fn close_gateway_while_its_request_waits(router: Router, request: &[u8], gate: G
     let mut gateway = std::net::TcpStream::connect(address).unwrap();
     gateway.write_all(request).unwrap();
     let mut events = Events::with_capacity(16);
-    for _ in 0..POLL_ROUNDS {
-        if shared.line_count(gate) == 1 {
-            break;
-        }
-        step_io_loop_with_budget(&mut io_loop, &mut events, Instant::now(), STREAM_READ_BUDGET);
-    }
-    assert_eq!(shared.line_count(gate), 1, "the request waits at {gate:?}");
+    step_loop_until(&mut io_loop, &mut events, "the request waits at its gate", |_| {
+        shared.line_count(gate) == 1
+    });
     assert_eq!(io_loop.links.len(), 1, "the loop holds the socket of the gateway");
     drop(gateway);
-    for _ in 0..POLL_ROUNDS {
-        if io_loop.links.is_empty() {
-            break;
-        }
-        step_io_loop_with_budget(&mut io_loop, &mut events, Instant::now(), STREAM_READ_BUDGET);
-    }
-    assert!(
-        io_loop.links.is_empty(),
-        "the close of the gateway ends a socket whose request waits at {gate:?}"
+    step_loop_until(
+        &mut io_loop,
+        &mut events,
+        "the close ends a socket that waits",
+        |io_loop| io_loop.links.is_empty(),
     );
     assert_eq!(shared.line_count(gate), 0);
     drop(full);
@@ -1398,21 +1406,19 @@ impl PoolBench {
             .register(&mut socket, token, Interest::READABLE | Interest::WRITABLE)
             .unwrap();
         let (upstream, _) = self.listener.accept().unwrap();
-        upstream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        upstream.set_read_timeout(Some(WAIT_BOUND)).unwrap();
         (socket, upstream)
     }
 
     fn wait_readable(&mut self, token: Token) {
         let mut events = Events::with_capacity(16);
-        loop {
-            self.poll.poll(&mut events, Some(Duration::from_secs(30))).unwrap();
-            assert!(!events.is_empty(), "the event of {token:?} arrives");
-            if events
-                .iter()
-                .any(|event| event.token() == token && is_read_event(event))
-            {
-                return;
-            }
+        let started = Instant::now();
+        while !events
+            .iter()
+            .any(|event| event.token() == token && is_read_event(event))
+        {
+            assert!(started.elapsed() < WAIT_BOUND, "the event of {token:?} arrives");
+            self.poll.poll(&mut events, Some(WAIT_BOUND)).unwrap();
         }
     }
 }
@@ -1457,14 +1463,39 @@ fn find_forwarded_len(request: &[u8]) -> usize {
     16 + usize::from(header.path_len) + usize::from(header.meta_len) + header.body_len as usize
 }
 
+/// Waits and turns once as `IoLoop::run` does. A router job that is out ends in a completion that wakes the loop, so
+/// a wait for one that runs out its bound fails the test.
 fn step_io_loop_with_budget(io_loop: &mut IoLoop, events: &mut Events, now: Instant, budget: usize) {
-    let timeout = io_loop
-        .find_next_deadline(now)
-        .map(|at| at.saturating_duration_since(now))
-        .unwrap_or(Duration::from_secs(2))
-        .min(Duration::from_secs(2));
+    let has_completed = io_loop.take_completions_before_wait(now);
+    let awaits_completion = !has_completed && io_loop.core.has_router_jobs_out();
+    let timeout = if has_completed {
+        Duration::ZERO
+    } else if awaits_completion {
+        WAIT_BOUND
+    } else {
+        io_loop
+            .find_next_deadline(now)
+            .map(|at| at.saturating_duration_since(now))
+            .unwrap_or(Duration::from_secs(2))
+            .min(Duration::from_secs(2))
+    };
+    let waited_from = Instant::now();
     io_loop.poll.poll(events, Some(timeout)).unwrap();
+    io_loop.completion_rx.end_wait();
+    // On Windows a poll that mio cancels for a changed interest can return early without an event
+    assert!(
+        !awaits_completion || !events.is_empty() || waited_from.elapsed() < WAIT_BOUND,
+        "the completion of a router job wakes the loop"
+    );
     run_checked_turn(io_loop, events, now, budget);
+}
+
+/// Turns once on the events that are pending, and returns whether a wake of the loop is among them.
+fn take_wake(io_loop: &mut IoLoop, events: &mut Events) -> bool {
+    io_loop.poll.poll(events, Some(Duration::ZERO)).unwrap();
+    let has_woken = events.iter().any(|event| event.token() == WAKER);
+    run_checked_turn(io_loop, events, Instant::now(), STREAM_READ_BUDGET);
+    has_woken
 }
 
 fn run_checked_turn(io_loop: &mut IoLoop, events: &Events, now: Instant, budget: usize) {
@@ -1476,15 +1507,23 @@ fn check_links(io_loop: &IoLoop) {
     io_loop.core.check_links(io_loop.links.values().map(|link| link.id));
 }
 
-/// Steps the loop until the sockets its clients dropped leave it, then checks that every counter is back at zero.
-fn close_links_and_check_counters(io_loop: &mut IoLoop, events: &mut Events) {
-    for _ in 0..POLL_ROUNDS {
-        if io_loop.links.is_empty() {
-            break;
-        }
+/// Steps the loop until `is_done`, as a poll on Windows can return without an event.
+fn step_loop_until(io_loop: &mut IoLoop, events: &mut Events, what: &str, is_done: impl Fn(&IoLoop) -> bool) {
+    let started = Instant::now();
+    while !is_done(io_loop) {
+        assert!(started.elapsed() < WAIT_BOUND, "{what}");
         step_io_loop_with_budget(io_loop, events, Instant::now(), STREAM_READ_BUDGET);
     }
-    assert!(io_loop.links.is_empty(), "the loop ends the sockets its clients closed");
+}
+
+/// Steps the loop until the sockets its clients dropped leave it, then checks that every counter is back at zero.
+fn close_links_and_check_counters(io_loop: &mut IoLoop, events: &mut Events) {
+    step_loop_until(
+        io_loop,
+        events,
+        "the loop ends the sockets its clients closed",
+        |io_loop| io_loop.links.is_empty(),
+    );
     assert_eq!(io_loop.core.shared().collect_counters(), CounterSnapshot::default());
 }
 
@@ -1504,6 +1543,7 @@ fn connect_handshaked_tcp(
     let mut scratch = vec![0; TLS_MUX_SCRATCH_BYTES];
     let mut rx_buf = [0u8; 16 * 1024];
     while !client.is_ready() || client.has_unsent() {
+        assert!(now.elapsed() < WAIT_BOUND, "the handshake ends");
         let _ = client.write_tls(&mut scratch, &mut socket);
         step_io_loop_with_budget(io_loop, events, now, STREAM_READ_BUDGET);
         while let Ok(len) = socket.read(&mut rx_buf) {

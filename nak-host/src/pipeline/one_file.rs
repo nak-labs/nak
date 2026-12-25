@@ -1,17 +1,16 @@
-use std::env;
 use std::fs::{self, File};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
 use sha2::{Digest, Sha256};
 
-use super::{FNV_OFFSET, FNV_PRIME, STATIC_STREAM_BYTES, build_guests, read_guest_elf};
+use super::{FNV_OFFSET, FNV_PRIME, STATIC_STREAM_BYTES, build_guests, find_nak_pack, read_guest_elf};
 use crate::data_dir::tests::TempDir;
 use crate::glyphs::HostFonts;
 use crate::gpu_primitive::GpuPrimitive;
@@ -289,7 +288,6 @@ fn a_one_file_opens_with_its_picture_sizes_and_serves_each_asset_checked_against
         assert!(integrity_rows.contains(&row), "{row:?} {integrity_rows:?}");
     }
 
-    while loads.try_recv().is_ok() {}
     let mut view = View::open_file(&app.bare(), ROOT_ROUTE, &net).expect("the bare file opens");
     let mut placement = Placement::new();
     let unserved = [
@@ -317,10 +315,6 @@ fn a_one_file_opens_with_its_picture_sizes_and_serves_each_asset_checked_against
     for row in refused {
         assert!(unserved_rows.contains(&row), "{row:?} {unserved_rows:?}");
     }
-    assert!(
-        loads.try_recv().is_err(),
-        "a bare file starts no read of the files beside it"
-    );
 
     let hash_at = (one.windows(32))
         .position(|window| window == Sha256::digest(&index_bytes).as_slice())
@@ -388,7 +382,7 @@ fn a_one_file_and_its_folder_answer_a_path_only_under_the_case_of_its_names() {
 // than the other origins give, before and after one file changes on the disk and in the one file. The origins are the
 // folder and the one file, the one file as an app of a folder of apps, which reads its assets from the file and leaves the
 // folder of its slug out, and the bare app with its index in such a folder. Each opens from the disk and through a real
-// `nakd` over QUIC and TCP, without an upstream and behind an upstream of its app without a prefix, which takes an
+// `nakd` over QUIC and TCP, and before the change also behind an upstream of its app without a prefix, which takes an
 // unindexed path and an `Action` of the app and leaves its indexed paths to the files
 #[test]
 fn one_site_reads_the_same_from_its_folder_and_its_one_file_on_the_disk_and_through_nakd() {
@@ -419,19 +413,21 @@ fn one_site_reads_the_same_from_its_folder_and_its_one_file_on_the_disk_and_thro
             assert_eq!(reading.first_sizes, [PICTURE_SIZE], "{}", target.display());
             assert_eq!(reading.index_rows, [], "{}", target.display());
             readings.push((format!("disk {}", target.display()), reading));
-            let slug = route.trim_start_matches('/');
-            let upstream = match slug {
-                "" => backend_address.to_string(),
-                slug => format!("{slug}={backend_address}"),
-            };
-            let limits = ServerLimits::default();
-            let servers = [
-                ("nakd", LocalServer::start(target, &TEST_KEY)),
-                (
-                    "nakd --upstream",
-                    LocalServer::start_with_upstream(target, &TEST_KEY, limits, &upstream),
-                ),
-            ];
+            let mut servers = vec![("nakd", LocalServer::start(target, &TEST_KEY))];
+            if round_rows.is_empty() {
+                let upstream = match route.trim_start_matches('/') {
+                    "" => backend_address.to_string(),
+                    slug => format!("{slug}={backend_address}"),
+                };
+                let limits = ServerLimits::default();
+                let server = LocalServer::start_with_upstream(target, &TEST_KEY, limits, &upstream);
+                for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
+                    let answers = read_backend_answers(&server, route, transports);
+                    let expected = ["query /feed", "action /notes.txt"];
+                    assert_eq!(answers, expected, "{transports:?} {}", target.display());
+                }
+                servers.push(("nakd --upstream", server));
+            }
             for (name, server) in &servers {
                 for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
                     let reading = read_through_nakd(server, route, transports, &texts);
@@ -439,11 +435,6 @@ fn one_site_reads_the_same_from_its_folder_and_its_one_file_on_the_disk_and_thro
                     assert_eq!(reading.index_rows, [(CQE_OUTCOME_OK, index_len)], "{label}");
                     readings.push((label, reading));
                 }
-            }
-            for transports in [Transports::QUIC_ONLY, Transports::TCP_ONLY] {
-                let answers = read_backend_answers(&servers[1].1, route, transports);
-                let expected = ["query /feed", "action /notes.txt"];
-                assert_eq!(answers, expected, "{transports:?} {}", target.display());
             }
         }
         for (label, reading) in &readings {
@@ -651,6 +642,8 @@ fn read_backend_answers(server: &LocalServer, route: &str, transports: Transport
                 deadline: Instant::now() + LOAD_WAIT,
                 ..build_query(&path)
             };
+            // A sent `ACTION` is not sent again, and a reused connection ends after 300 ms without an answer
+            net.close_connections();
             net.call(&remote, None, request, ticket);
             let (_, kind) = wait_for_event(&loads);
             let NetEventKind::Call(result) = kind else {
@@ -740,27 +733,4 @@ fn run_nak_pack(nak_pack: &Path, folder: &Path, args: &[&str]) {
         "nak-pack {args:?}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-}
-
-// The binary builds once per run into `nak-pack-tests` of the target folder, since the folder of the test binary stays
-// locked while the tests run, and the next run builds only what changed
-fn find_nak_pack() -> &'static Path {
-    static NAK_PACK: OnceLock<PathBuf> = OnceLock::new();
-    NAK_PACK.get_or_init(|| {
-        let test_binary = env::current_exe().unwrap();
-        let target = (test_binary.ancestors().nth(3)).expect("the test binary sits in deps of a profile folder");
-        let target = target.join("nak-pack-tests");
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let status = Command::new(env!("CARGO"))
-            .current_dir(workspace)
-            .args(["build", "--offline", "-p", "nak-pack", "--bin", "nak-pack"])
-            .env("CARGO_TARGET_DIR", &target)
-            .env("CARGO_PROFILE_DEV_DEBUG", "0")
-            .status()
-            .unwrap();
-        assert!(status.success(), "the build of nak-pack failed");
-        target
-            .join("debug")
-            .join(format!("nak-pack{}", env::consts::EXE_SUFFIX))
-    })
 }

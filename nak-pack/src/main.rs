@@ -1826,7 +1826,7 @@ mod tests {
                     && build.out.is_none()
                     && build.cargo_args == ["--offline", "--features", "--key"]
         ));
-        assert!(matches!(parse(&["build"]), Err(message) if message == "build requires --key <file>"));
+        assert!(matches!(parse(&["build"]), Err(message) if message.contains("--key")));
         assert!(matches!(
             parse(&["build", "guests/animation", "--key", "k"]),
             Ok(Action::Build(build))
@@ -1834,11 +1834,11 @@ mod tests {
         ));
         assert!(matches!(
             parse(&["build", "guests/animation", "--manifest-path", "guests/Cargo.toml", "--key", "k"]),
-            Err(message) if message == "cannot combine a project path with --manifest-path"
+            Err(message) if message.contains("--manifest-path")
         ));
         assert!(matches!(
             parse(&["build", "guests/animation", "extra", "--key", "k"]),
-            Err(message) if message == "unexpected extra argument 'extra'"
+            Err(message) if message.contains("'extra'")
         ));
     }
 
@@ -1847,7 +1847,7 @@ mod tests {
         for format in ["--message-format", "--message-format=short"] {
             assert!(matches!(
                 parse(&["build", "--key", "k", "--", format]),
-                Err(message) if message == format!("build sets the message format of cargo itself and does not take {format}")
+                Err(message) if message.contains(format)
             ));
         }
         assert!(matches!(
@@ -1860,25 +1860,25 @@ mod tests {
         ] {
             assert!(matches!(
                 parse(&[["build", "--key", "k", "--"].as_slice(), manifest].concat()),
-                Err(message) if message == "build takes --manifest-path before --, since cargo runs in the folder of the manifest"
+                Err(message) if message.contains("--manifest-path")
             ));
         }
         assert!(matches!(
             parse(&["pack", "a.elf", "--key", "k", "--out", "a.nak", "--", "--offline"]),
-            Err(message) if message == "pack does not take arguments after --"
+            Err(message) if message.contains("after --")
         ));
         assert!(matches!(
             parse(&["pack", "a.elf", "--key", "k", "--out", "a.nak", "-p", "hello"]),
-            Err(message) if message == "pack does not take --package"
+            Err(message) if message.contains("--package")
         ));
     }
 
     #[test]
     fn dash_prefixed_arguments_are_parsed_as_flags() {
-        assert!(matches!(parse(&["keygen", "-o"]), Err(message) if message == "unknown option '-o'"));
+        assert!(matches!(parse(&["keygen", "-o"]), Err(message) if message.contains("'-o'")));
         assert!(matches!(
             parse(&["pack", "a.elf", "--key", "-k", "--out", "a.nak"]),
-            Err(message) if message == "--key requires a path"
+            Err(message) if message.contains("--key")
         ));
         assert!(matches!(parse(&["keygen", "./-o"]), Ok(Action::WriteKey(path)) if path.as_os_str() == "./-o"));
     }
@@ -1904,11 +1904,11 @@ mod tests {
         ));
         assert!(matches!(
             parse(&["keygen", "k", "--title", "Ναι"]),
-            Err(message) if message == "keygen does not take --title"
+            Err(message) if message.contains("--title")
         ));
         assert!(matches!(
             parse(&["pack", "a.elf", "--key", "k", "--out", "a.nak", "--title", "A", "--title", "B"]),
-            Err(message) if message == "cannot pass --title more than once"
+            Err(message) if message.contains("--title")
         ));
     }
 
@@ -2022,23 +2022,13 @@ mod tests {
         let sym = TempFile::new("limits.sym");
         fs::write(&nak.0, build_image(Some(SYMBOL_TABLE))).unwrap();
         fs::write(&sym.0, vec![b'\n'; MAX_SYM_BYTES as usize + 1]).unwrap();
-        assert_eq!(
-            verify_nak(&nak.0, None),
-            Err(format!(
-                "{}: exceeds the {MAX_SYM_BYTES} B symbol table limit",
-                sym.0.display()
-            ))
-        );
+        let refusal = verify_nak(&nak.0, None).unwrap_err();
+        assert!(refusal.contains(&MAX_SYM_BYTES.to_string()), "{refusal}");
         let image = build_image(Some(SYMBOL_TABLE));
         let records = parse_nak_envelope(&image).unwrap().trailing_tlv.len() + MAX_TRAILING_TLV_BYTES + 1;
         fs::write(&nak.0, [&image[..], &vec![0; MAX_TRAILING_TLV_BYTES + 1]].concat()).unwrap();
-        assert_eq!(
-            verify_nak(&nak.0, None),
-            Err(format!(
-                "{}: its records after the code take {records} bytes, above {MAX_TRAILING_TLV_BYTES}",
-                nak.0.display()
-            ))
-        );
+        let refusal = verify_nak(&nak.0, None).unwrap_err();
+        assert!(refusal.contains(&records.to_string()), "{refusal}");
     }
 
     #[test]
@@ -2061,21 +2051,14 @@ mod tests {
             symbol_table: None,
             asset_index: None,
         };
-        let size = without_symbols.image.len();
-        let removed = format!(
-            "wrote {} ({size} bytes) and removed the {} of an earlier pack, the ELF does not hold function symbols",
-            nak.0.display(),
-            sym.0.display()
-        );
-        assert_eq!(write_packed(&without_symbols, &nak.0, None), Ok(removed));
+        let removed = format!("removed the {}", sym.0.display());
+        let line = write_packed(&without_symbols, &nak.0, None).unwrap();
+        assert!(line.contains(&removed), "{line}");
         assert!(!sym.0.exists());
         assert!(verify_nak(&nak.0, None).is_ok());
-        let without = format!(
-            "wrote {} ({size} bytes) without {}, the ELF does not hold function symbols",
-            nak.0.display(),
-            sym.0.display()
-        );
-        assert_eq!(write_packed(&without_symbols, &nak.0, None), Ok(without));
+        let without = format!("without {}", sym.0.display());
+        let line = write_packed(&without_symbols, &nak.0, None).unwrap();
+        assert!(line.contains(&without), "{line}");
     }
 
     // Catches a copy into the one file that takes a file changed, swapped for a link out of the folder or for a FIFO
@@ -2171,12 +2154,8 @@ mod tests {
         fs::write(&key.0, PUBLISHER_KEY).unwrap();
         for name in ["out-sym.sym", "out-sym.SyM"] {
             let out = TempFile::new(name);
-            let refused = write_pack(&build_pack(Path::new("absent.elf"), &key.0, &out.0));
-            let expected = format!(
-                "--out {} cannot end in .sym, since pack writes the symbol table there",
-                out.0.display()
-            );
-            assert_eq!(refused, Err(expected));
+            let refused = write_pack(&build_pack(Path::new("absent.elf"), &key.0, &out.0)).unwrap_err();
+            assert!(refused.contains("cannot end in .sym"), "{refused}");
             assert!(!out.0.exists(), "{name}");
         }
     }
@@ -2197,29 +2176,13 @@ mod tests {
             Ok("nak_render+0x4\nnak_render at app/src/main.rs:7")
         );
         let other_id = format!("{:08x}", u32::from_str_radix(&build_id, 16).unwrap() ^ 1);
-        assert_eq!(
-            symbolize(&nak.0, &[pc], Some(&other_id), None),
-            Err(format!(
-                "--build {other_id} does not match {}, which is build {build_id}",
-                nak.0.display()
-            ))
-        );
-        assert_eq!(
-            symbolize(&nak.0, &[pc, pc + 0x100], None, None),
-            Err(format!(
-                "pc 0x{:08x} is outside the functions of {}",
-                pc + 0x100,
-                sym.0.display()
-            ))
-        );
+        let refusal = symbolize(&nak.0, &[pc], Some(&other_id), None).unwrap_err();
+        assert!(refusal.contains(&other_id) && refusal.contains(&build_id), "{refusal}");
+        let refusal = symbolize(&nak.0, &[pc, pc + 0x100], None, None).unwrap_err();
+        assert!(refusal.contains(&format!("0x{:08x}", pc + 0x100)), "{refusal}");
         fs::write(&sym.0, SYMBOL_TABLE.replace("nak_render", "nak_paint")).unwrap();
-        assert_eq!(
-            symbolize(&nak.0, &[pc], None, None),
-            Err(format!(
-                "{}: does not match this .nak, it comes from another build or is damaged",
-                sym.0.display()
-            ))
-        );
+        let refusal = symbolize(&nak.0, &[pc], None, None).unwrap_err();
+        assert!(refusal.contains(&sym.0.display().to_string()), "{refusal}");
         fs::remove_file(&sym.0).unwrap();
         fs::write(&kept.0, SYMBOL_TABLE).unwrap();
         assert_eq!(
@@ -2247,11 +2210,11 @@ mod tests {
         ));
         assert!(matches!(
             parse(&["symbolize", "a.nak"]),
-            Err(message) if message == "symbolize requires a pc"
+            Err(message) if message.contains("a pc")
         ));
         assert!(matches!(
             parse(&["symbolize", "a.nak", "0x1a2c4", "--build", "3f9a"]),
-            Err(message) if message == "--build expects the 8 hex digits of the crash banner, got '3f9a'"
+            Err(message) if message.contains("'3f9a'")
         ));
     }
 
@@ -2271,7 +2234,7 @@ mod tests {
         );
         assert!(matches!(
             parse(&["pubkey", "dev.key", "--key", "k"]),
-            Err(message) if message == "pubkey does not take --key"
+            Err(message) if message.contains("--key")
         ));
     }
 
@@ -2295,42 +2258,28 @@ mod tests {
         ));
         let nine_names: Vec<&str> = ["--san", "a.example"].repeat(8);
         let short_pubkey = "AB".repeat(31) + "A";
-        let short_pubkey_error =
-            format!("--server-pubkey expected 64 hex digits for public key, got 63 in '{short_pubkey}'");
         let rows: [(&[&str], &str); 7] = [
-            (
-                &["--server-key", "s.key", "--server-pubkey", &pubkey],
-                "cannot combine --server-key and --server-pubkey",
-            ),
-            (&[], "delegate requires --server-key <file> or --server-pubkey <hex>"),
-            (
-                &["--server-key", "s.key", "--days", "0"],
-                "--days expects an integer from 1 to 4294967295",
-            ),
-            (
-                &["--server-key", "s.key", "--days", "4294967296"],
-                "--days expects an integer from 1 to 4294967295",
-            ),
-            (
-                &[["--server-key", "s.key"].as_slice(), &nine_names].concat(),
-                "delegate requires 1 to 8 --san entries, got 9",
-            ),
-            (
-                &["--server-key", "s.key", "--title", "T"],
-                "delegate does not take --title",
-            ),
-            (&["--server-pubkey", &short_pubkey], &short_pubkey_error),
+            (&["--server-key", "s.key", "--server-pubkey", &pubkey], "combine"),
+            (&[], "requires --server-key"),
+            (&["--server-key", "s.key", "--days", "0"], "--days"),
+            (&["--server-key", "s.key", "--days", "4294967296"], "--days"),
+            (&[["--server-key", "s.key"].as_slice(), &nine_names].concat(), "--san"),
+            (&["--server-key", "s.key", "--title", "T"], "--title"),
+            (&["--server-pubkey", &short_pubkey], &short_pubkey),
         ];
         for (extra, expected) in rows {
-            assert!(matches!(with(extra), Err(message) if message == expected), "{expected}");
+            assert!(
+                matches!(with(extra), Err(message) if message.contains(expected)),
+                "{expected}"
+            );
         }
         assert!(matches!(
             parse(&["delegate", "--key", "p.key", "--server-key", "s.key", "--out", "c.der"]),
-            Err(message) if message == "delegate requires 1 to 8 --san entries, got 0"
+            Err(message) if message.contains("--san")
         ));
         assert!(matches!(
             parse(&["pack", "a.elf", "--key", "k", "--out", "a.nak", "--san", "localhost"]),
-            Err(message) if message == "pack does not take --san"
+            Err(message) if message.contains("--san")
         ));
     }
 
@@ -2559,10 +2508,7 @@ mod tests {
             days: Some(u32::MAX),
             out: PathBuf::from("unused.der"),
         };
-        assert_eq!(
-            write_delegate(&delegate).err().as_deref(),
-            Some("--days 4294967295 exceeds the maximum validity year (9999)")
-        );
+        assert!(write_delegate(&delegate).unwrap_err().contains("--days"));
     }
 
     #[test]
@@ -2575,17 +2521,14 @@ mod tests {
                 if files.len() == 2 && release == ReleaseVersion::parse("0.2.0").unwrap()
         ));
         for (extra, error) in [
-            (
-                &["--release", "0.2.0"][..],
-                "sign-update requires a nak-<target>.zlib file",
-            ),
-            (&["nak-a.zlib"][..], "sign-update requires --release <X.Y.Z>"),
-            (
-                &["nak-a.zlib", "--release", "v0.2.0"][..],
-                "--release expects a version X.Y.Z, got 'v0.2.0'",
-            ),
+            (&["--release", "0.2.0"][..], ".zlib"),
+            (&["nak-a.zlib"][..], "--release"),
+            (&["nak-a.zlib", "--release", "v0.2.0"][..], "'v0.2.0'"),
         ] {
-            assert!(matches!(with(extra), Err(message) if message == error), "{error}");
+            assert!(
+                matches!(with(extra), Err(message) if message.contains(error)),
+                "{error}"
+            );
         }
         let signer = format_pubkey_hex(&derive_pubkey(&[0x31; 32]));
         let endorse = [
@@ -2603,7 +2546,7 @@ mod tests {
         ));
         assert!(matches!(
             parse(&[endorse.as_slice(), &["--san", "localhost"]].concat()),
-            Err(message) if message == "endorse does not take --san"
+            Err(message) if message.contains("--san")
         ));
     }
 

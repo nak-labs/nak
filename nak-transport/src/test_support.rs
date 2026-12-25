@@ -1,14 +1,15 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ed25519_dalek::{Signer, SigningKey};
 use quinn_proto::TimeSource;
 use rustls::time_provider::TimeProvider;
 use rustls_pki_types::UnixTime;
 
 use nak_abi::delegation::DelegationSan;
+use nak_abi::rotation::build_rotation_message;
 use nak_pack::{
-    PublisherKeyFile, build_delegation, build_delegation_with_chain, build_rotated_key_file, derive_pubkey,
-    parse_publisher_key_file,
+    PublisherKeyFile, build_delegation, build_delegation_with_chain, derive_pubkey, parse_publisher_key_file,
 };
 
 pub const PUBLISHER_KEY: [u8; 32] = [0x11; 32];
@@ -72,13 +73,27 @@ pub fn build_leaf() -> Vec<u8> {
     .expect("the test delegation builds")
 }
 
-pub fn build_rotated_key(rotations: u8) -> PublisherKeyFile {
-    let mut key = parse_publisher_key_file(&PUBLISHER_KEY).expect("a seed of 32 bytes reads");
-    for rotation in 0..rotations {
-        let file = build_rotated_key_file(&key, &[0x40 + rotation; 32]).expect("the test key rotates");
-        key = parse_publisher_key_file(&file).expect("a rotated key file reads back");
+/// The key chain of the keys of `seeds`, each signed by the one before it.
+pub fn build_chain(seeds: &[[u8; 32]]) -> Vec<u8> {
+    let genesis = derive_pubkey(&seeds[0]);
+    let mut chain = genesis.to_vec();
+    for (index, pair) in (1..).zip(seeds.windows(2)) {
+        let new_pubkey = derive_pubkey(&pair[1]);
+        let message = build_rotation_message(&genesis, index, &new_pubkey);
+        chain.extend_from_slice(&new_pubkey);
+        chain.extend_from_slice(&SigningKey::from_bytes(&pair[0]).sign(&message).to_bytes());
     }
-    key
+    chain
+}
+
+pub fn build_rotated_key(rotations: u8) -> PublisherKeyFile {
+    let mut seeds = vec![PUBLISHER_KEY];
+    seeds.extend((0..rotations).map(|rotation| [0x40 + rotation; 32]));
+    let mut file = seeds[usize::from(rotations)].to_vec();
+    if rotations > 0 {
+        file.extend_from_slice(&build_chain(&seeds));
+    }
+    parse_publisher_key_file(&file).expect("a rotated key file reads back")
 }
 
 pub fn build_rotated_leaf(key: &PublisherKeyFile) -> Vec<u8> {

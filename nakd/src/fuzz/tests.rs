@@ -9,6 +9,7 @@ const CORPUS_VARIABLE: &str = "NAK_FUZZ_CORPUS";
 type FuzzTarget<'a> = (&'a str, &'a dyn Fn(&[u8]));
 
 #[test]
+#[ignore = "replays the corpus that NAK_FUZZ_CORPUS names"]
 fn every_corpus_input_passes_the_fuzz_targets_of_nakd() {
     let core = TcpCore::new();
     replay_corpus(&[
@@ -57,10 +58,7 @@ fn the_gateway_target_ends_with_zero_counters_after_requests_split_at_any_byte()
 
 /// A missing or empty folder fails, so a renamed target is not skipped.
 fn replay_corpus(targets: &[FuzzTarget]) {
-    let Some(corpus) = env::var_os(CORPUS_VARIABLE) else {
-        println!("{CORPUS_VARIABLE} is not set, so the corpus is not replayed");
-        return;
-    };
+    let corpus = env::var_os(CORPUS_VARIABLE).expect("NAK_FUZZ_CORPUS names the corpus folder");
     for &(target, check) in targets {
         let folder = Path::new(&corpus).join(target);
         let entries =

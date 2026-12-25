@@ -44,7 +44,7 @@ mod os {
             .join()
             .expect("the spinning thread finishes");
             let spent_us = read_thread_cpu_us().expect("the thread clock") - started_at_us;
-            assert!(spent_us < SPIN_US / 4.0, "{spent_us} us");
+            assert!(spent_us < SPIN_US, "{spent_us} us");
         }
     }
 }

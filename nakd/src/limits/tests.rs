@@ -103,8 +103,10 @@ fn status_line_sums_worker_totals_and_lists_active_waiting_gates() {
         shared.max_upstream_sockets,
     );
     let rest = format!(
-        "6 apps, 1 QUIC and 2 TCP connections of 4096, memory 5 of 448 MiB, 0 of {jobs} router jobs, \
-         0 of {files} open files, 0 of {sockets} upstream sockets, 2 requests, 3 MiB sent"
+        "6 apps, 1 QUIC and 2 TCP connections of {}, memory 5 of {} MiB, 0 of {jobs} router jobs, \
+         0 of {files} open files, 0 of {sockets} upstream sockets, 2 requests, 3 MiB sent",
+        shared.limits.max_connections,
+        shared.rules.cap >> 20,
     );
     for (secs, up) in [(0, "0s"), (62, "1m 2s"), (3 * SECS_PER_DAY + 4 * 3600 + 59, "3d 4h")] {
         assert_eq!(shared.format_status(6, at(secs)), format!("up {up}, {rest}"));

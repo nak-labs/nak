@@ -1,6 +1,5 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
@@ -16,7 +15,6 @@ use nakd::{AppError, Reply, Router, ServerLimits};
 use super::*;
 
 const TEXT: &str = "h\u{e9}llo";
-const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 // Catches a body, a code or a content type of the server lost on a transport, an answer past the buffer that lands, an answer
 // the guest asked to drop that lands, a `CQE_UTF8` that does not follow the bytes, and a TCP call without `CQE_DEGRADED`
@@ -64,6 +62,9 @@ fn a_query_and_an_action_return_their_body_content_type_and_code_on_each_transpo
                 0
             )
         );
+        // A sent `ACTION` is not sent again, so each goes out on a new connection, which has no probe for a server that
+        // does not answer in 300 ms
+        net.close_connections();
         let echoed = call(CallRequest {
             body: Bytes::from_static(&[0xFF, 0]),
             ..build_call(WIRE_OP_ACTION, "/save", 2)
@@ -72,6 +73,7 @@ fn a_query_and_an_action_return_their_body_content_type_and_code_on_each_transpo
             (echoed.content_type, echoed.flags, echoed.body.as_slice()),
             (CONTENT_BYTES, degraded, &[0xFF, 0][..])
         );
+        net.close_connections();
         let unread = call(CallRequest {
             body: Bytes::from_static(b"kept"),
             ..build_call(WIRE_OP_ACTION, "/save", 0)
@@ -160,7 +162,7 @@ fn a_dropped_instance_reports_no_result_for_an_action_the_server_took() {
     };
 
     net.call(&remote, None, save(7), 1);
-    has_started.recv().unwrap();
+    has_started.recv_timeout(LOAD_WAIT).unwrap();
     net.cancel_instance(7);
     barrier(2);
     release.send(()).unwrap();
@@ -180,22 +182,4 @@ fn a_call_a_client_without_its_network_thread_refuses_ends_with_connect_failed()
         panic!("a call ends with the result of a call");
     };
     assert_eq!(result.code, TRANSPORT_ERR_CONNECT_FAILED);
-}
-
-fn build_call(wire_op: u8, path: &str, recv_len: u32) -> CallRequest {
-    CallRequest {
-        wire_op,
-        flags: 0,
-        instance: 1,
-        slug: String::new(),
-        path: Bytes::copy_from_slice(path.as_bytes()),
-        meta: Vec::new(),
-        body: Bytes::new(),
-        content_type: 0,
-        recv_len,
-        timeout: CALL_TIMEOUT,
-        deadline: Instant::now() + CALL_TIMEOUT,
-        takes_digest: false,
-        renews_deadline: false,
-    }
 }
