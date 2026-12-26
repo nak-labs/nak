@@ -309,6 +309,9 @@ const PAINT_FIELDS: u32 = EXT_PAINT_BG
     | EXT_PAINT_BORDER_WIDTH
     | EXT_PAINT_SHADOW;
 const CQ_BLUR_BITS: u32 = 0xFF << 16;
+// @PERF A `bool` for each of the two costs the 10,000 cards of the dashboard 12 instructions a card
+const REQUESTED_CAPTURE: u8 = 1 << 0;
+const REQUESTED_SEARCH: u8 = 1 << 1;
 // `Ext::image_mode` holds word 1 of an image block in its low half and the bits a style set in its high half
 const IMAGE_SET_BITS_SHIFT: u32 = 16;
 const BUTTON_STYLE: Style = Style::new()
@@ -343,8 +346,8 @@ pub struct Ui<'p, S> {
     redraw_requested     : bool,
     redraw_at_us         : u64,
     wake_at_us           : u64,
-    capture_requested    : bool,
-    search_requested     : bool,
+    /// `REQUESTED_CAPTURE` and `REQUESTED_SEARCH`.
+    requests             : u8,
     hover_wake_requested : bool,
 
     hover_ids            : [u64; FRAME_HOVER_IDS],
@@ -385,8 +388,7 @@ impl<'p, S: ElementSink> Ui<'p, S> {
             redraw_requested: false,
             redraw_at_us: 0,
             wake_at_us: 0,
-            capture_requested: false,
-            search_requested: false,
+            requests: 0,
             hover_wake_requested: false,
             hover_ids: frame.hover_ids.map(clear_disabled),
             pressed_id: frame.pressed_id,
@@ -1667,13 +1669,13 @@ impl<'p, S: ElementSink> Ui<'p, S> {
     /// The Host then locks and hides the pointer and sends every key, the text and the mouse motion as events, until
     /// Escape is held for 600 ms or the window loses the focus.
     pub fn request_capture(&mut self) {
-        self.capture_requested = true;
+        self.requests |= REQUESTED_CAPTURE;
     }
 
     /// Whether this frame called `request_capture`.
     #[doc(hidden)]
     pub fn has_requested_capture(&self) -> bool {
-        self.capture_requested
+        self.requests & REQUESTED_CAPTURE != 0
     }
 
     /// Takes `Ctrl+F` for the app's search, returning `true` in the frame where the user pressed it. Call it in every
@@ -1686,14 +1688,14 @@ impl<'p, S: ElementSink> Ui<'p, S> {
     /// }
     /// ```
     pub fn request_search(&mut self) -> bool {
-        self.search_requested = true;
+        self.requests |= REQUESTED_SEARCH;
         self.sink.is_search_pressed()
     }
 
     /// Whether this frame called `request_search`.
     #[doc(hidden)]
     pub fn has_requested_search(&self) -> bool {
-        self.search_requested
+        self.requests & REQUESTED_SEARCH != 0
     }
 
     /// The Host moves the focus to the text input `id` of this frame in the active View, when neither the address bar
