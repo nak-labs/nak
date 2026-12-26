@@ -2737,7 +2737,7 @@ fn watched_boxes_hold_the_inner_box_inside_the_view_and_wake_the_guest_only_for_
     };
     solve(&mut solver, 9999);
     let mut entries = Vec::new();
-    assert!(solver.build_watch_entries(&[], &mut entries));
+    assert!(solver.build_watch_entries(&[], None, &mut entries));
     let max_scroll_y = 10 + 50 + 3000 + 30 - 600;
     let root_entry = WatchEntry {
         id: ROW,
@@ -2767,7 +2767,7 @@ fn watched_boxes_hold_the_inner_box_inside_the_view_and_wake_the_guest_only_for_
     };
     assert_eq!(entries, [root_entry, card_entry]);
     let sent = entries.clone();
-    assert!(!solver.build_watch_entries(&sent, &mut entries));
+    assert!(!solver.build_watch_entries(&sent, None, &mut entries));
     type EditSent = fn(&mut [WatchEntry]);
     let change = |edit: EditSent| {
         let mut changed = sent.clone();
@@ -2779,7 +2779,7 @@ fn watched_boxes_hold_the_inner_box_inside_the_view_and_wake_the_guest_only_for_
         sent[1].x += 3;
         sent[1].y -= 3;
     });
-    assert!(!solver.build_watch_entries(&quiet, &mut entries), "moves alone");
+    assert!(!solver.build_watch_entries(&quiet, None, &mut entries), "moves alone");
     let waking: [(&str, EditSent); 5] = [
         ("a new size", |sent| sent[1].width += 1),
         ("a box seen before", |sent| sent[1].flags = WATCH_FLAG_VISIBLE),
@@ -2788,10 +2788,10 @@ fn watched_boxes_hold_the_inner_box_inside_the_view_and_wake_the_guest_only_for_
         ("a new id", |sent| sent[1].id = OTHER_ROW),
     ];
     for (name, edit) in waking {
-        assert!(solver.build_watch_entries(&change(edit), &mut entries), "{name}");
+        assert!(solver.build_watch_entries(&change(edit), None, &mut entries), "{name}");
     }
     solve(&mut solver, 0);
-    assert!(solver.build_watch_entries(&sent, &mut entries));
+    assert!(solver.build_watch_entries(&sent, None, &mut entries));
     assert_eq!(entries[1].flags, WATCH_FLAG_VISIBLE);
 }
 
@@ -2817,12 +2817,12 @@ fn a_frame_with_more_than_32_watches_finds_the_last_entry_of_each_by_its_id() {
     arena.capture(&mut solver, &elements, 0).unwrap();
     solve_at(&mut solver, 800, 0);
     let mut entries = Vec::new();
-    assert!(solver.build_watch_entries(&[], &mut entries));
+    assert!(solver.build_watch_entries(&[], None, &mut entries));
     let mut sent = entries.clone();
     sent.reverse();
-    assert!(!solver.build_watch_entries(&sent, &mut entries));
+    assert!(!solver.build_watch_entries(&sent, None, &mut entries));
     sent[5].height += 1;
-    assert!(solver.build_watch_entries(&sent, &mut entries));
+    assert!(solver.build_watch_entries(&sent, None, &mut entries));
 }
 
 // Catches `i32` overflow in Passes 1..4 from guest-controlled `u16` fields, nested rows of expanding children whose
@@ -7684,7 +7684,7 @@ fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
             .unwrap();
         solver.set_scale(scale_permille);
         solve_at(&mut solver, 400, 0);
-        solver.build_watch_entries(&[], &mut entries);
+        solver.build_watch_entries(&[], None, &mut entries);
         assert_eq!([entries[1].width, entries[1].height], [21, 21], "{scale_permille}");
     }
 
@@ -7701,7 +7701,7 @@ fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
             for view_h in [7, 100, 301] {
                 let viewport = ClipRect::from_viewport(0, 0, 200, view_h);
                 solve_view(&mut solver, viewport, i32::MAX);
-                solver.build_watch_entries(&[], &mut entries);
+                solver.build_watch_entries(&[], None, &mut entries);
                 let root = entries[0];
                 let case = format!("{content_h} in {view_h} at {scale_permille}");
                 assert!(
@@ -7715,7 +7715,7 @@ fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
             .unwrap();
         for device_w in 1..=300 {
             solve_view(&mut solver, ClipRect::from_viewport(0, 0, device_w, 50), 0);
-            solver.build_watch_entries(&[], &mut entries);
+            solver.build_watch_entries(&[], None, &mut entries);
             let viewport_width = to_logical_size(device_w.into(), scale_permille);
             assert_eq!(
                 i64::from(entries[0].width),
@@ -7737,7 +7737,7 @@ fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
     arena.capture(&mut solver, &page, 0).unwrap();
     solver.set_scale(1250);
     solve_view(&mut solver, ClipRect::from_viewport(0, 0, 200, 300), 6);
-    solver.build_watch_entries(&[], &mut entries);
+    solver.build_watch_entries(&[], None, &mut entries);
     assert_eq!(entries[1].y, -4);
     assert_eq!([entries[1].dev_inner_width, entries[1].dev_inner_height], [26, 26]);
 
@@ -7746,7 +7746,7 @@ fn a_watched_box_reads_back_what_the_guest_wrote_and_fits_the_device_box() {
         .unwrap();
     solver.set_scale(500);
     solve_view(&mut solver, ClipRect::from_viewport(0, 0, 0, 50), 0);
-    solver.build_watch_entries(&[], &mut entries);
+    solver.build_watch_entries(&[], None, &mut entries);
     assert_eq!(entries[0].width, 0);
 }
 
@@ -9048,7 +9048,7 @@ fn a_virtual_list_wakes_its_guest_near_an_end_of_its_written_rows_that_is_no_end
         let fonts = &mut DeterministicFonts::default();
         solver.solve(viewport, &scrolls, -1, -1, 0, None, None, fonts, &mut []);
         let mut entries = Vec::new();
-        let wakes = solver.build_watch_entries(sent, &mut entries);
+        let wakes = solver.build_watch_entries(sent, None, &mut entries);
         (wakes, entries)
     };
     write(&mut solver, list([4000, 2000]), 100..130);
@@ -9124,7 +9124,7 @@ impl VirtualGuest {
 
     pub(crate) fn follow(&mut self, solver: &mut LayoutSolver) -> bool {
         let mut entries = Vec::new();
-        if !solver.build_watch_entries(&self.sent, &mut entries) {
+        if !solver.build_watch_entries(&self.sent, None, &mut entries) {
             return false;
         }
         let entry = entries.iter().find(|entry| entry.id == VIRTUAL_LIST);

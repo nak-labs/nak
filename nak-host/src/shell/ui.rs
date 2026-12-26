@@ -7,7 +7,7 @@ use super::shortcuts::{ShellAction, find_shortcut_label};
 use super::tab::{MAX_VIEWS, OpenError, Tab};
 use super::{AddressPreview, BAR_HEIGHT, BODY_PADDING, BarField, ShellPopover, ViewportSize};
 use crate::glyphs::{CHEVRON_UP_ICON_TEXT, KEYBOARD_ICON_TEXT, TextMetrics, UPDATE_ICON_TEXT};
-use crate::layout::{ClipRect, LayoutSolver, MAX_MATCHES, PageFind, measure_text_width};
+use crate::layout::{ClipRect, LayoutSolver, PageFind, measure_text_width};
 use crate::net::RemoteAddress;
 use crate::pages::{pick_key_colors, write_key, write_key_dots};
 use crate::pins::{KeyStatus, PublisherKey, SameKey};
@@ -954,7 +954,7 @@ fn format_match_count(find: &PageFind) -> String {
         return "No results".into();
     }
     let [active, count] = [find.active_rank(), find.count()].map(|number| format_count(number as u64));
-    let more = if find.count() == MAX_MATCHES { "+" } else { "" };
+    let more = if find.is_cut() { "+" } else { "" };
     format!("{active}/{count}{more}")
 }
 

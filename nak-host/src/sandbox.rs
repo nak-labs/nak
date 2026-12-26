@@ -7,6 +7,7 @@ use core::fmt;
 use core::hint::cold_path;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
+use core::ops::Range;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::io;
@@ -50,6 +51,8 @@ const ARENA_BYTES: usize = 1 << 32;
 const TOTAL_RESERVE_BYTES: usize = ARENA_BYTES + 2 * GUARD_BYTES;
 const _: () = assert!(usize::BITS == 64, "the 4 GB Arena requires a 64-bit host");
 const COMPARED_CHUNK_BYTES: usize = 4096;
+const KEPT_CHUNK_BYTES: u32 = 64 * OS_PAGE_BYTES;
+const EMPTY_PAGE: [u8; OS_PAGE_BYTES as usize] = [0; OS_PAGE_BYTES as usize];
 /// The shortest copy that `copy_from_guest` hands to the AVX loads where the CPU has them.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 const WIDE_COPY_MIN_BYTES: usize = 4096;
@@ -321,6 +324,11 @@ impl NakInstance {
     /// Copies a completion payload to `offset` in the guest heap. Out-of-bounds ranges record a sticky `GuestFault` like
     /// `run_render` so worker threads cannot panic and abort the process.
     pub fn store_heap_bytes(&mut self, offset: u32, bytes: &[u8]) -> Result<(), GuestFault> {
+        // @SAFETY A fault of `return_pages` can leave pages without memory behind them, so a stopped guest does not
+        // receive bytes from the Host
+        if let Some(fault) = self.fault {
+            return Err(fault);
+        }
         if bytes.is_empty() {
             return Ok(());
         }
@@ -354,7 +362,32 @@ impl NakInstance {
     /// input region, which ends at `calculate_arena_end`, at most `calculate_input_budget` bytes and a multiple of
     /// `HOST_INPUT_ALIGN`.
     pub fn run_render(&mut self, context: FrameContext, input: &[u8]) -> Result<u32, GuestFault> {
-        self.run_render_within(context, input, MAX_FRAME_INSTRUCTIONS)
+        self.run_render_within(context, input, MAX_FRAME_INSTRUCTIONS, true)
+    }
+
+    /// Runs between `keep_pages` and `return_pages`, without taking samples, so a search does not change which registers
+    /// the JIT pins.
+    pub fn run_test_render(
+        &mut self,
+        context: FrameContext,
+        input: &[u8],
+        instruction_limit: u32,
+    ) -> Result<u32, GuestFault> {
+        self.run_render_within(context, input, instruction_limit, false)
+    }
+
+    pub fn keep_pages(&mut self) -> Result<KeptPages, GuestFault> {
+        if let Some(fault) = self.fault {
+            return Err(fault);
+        }
+        (self.mem.keep_pages()).map_err(|trap| *self.fault.insert(GuestFault { pc: 0, trap }))
+    }
+
+    /// Clears the fault of a test render. A page the OS does not commit again is a new one, since its memory is gone.
+    pub fn return_pages(&mut self, kept: &KeptPages) -> Result<(), GuestFault> {
+        self.fault_callers.clear();
+        self.fault = (self.mem.return_pages(kept).err()).map(|trap| GuestFault { pc: 0, trap });
+        self.fault.map_or(Ok(()), Err)
     }
 
     fn run_render_within(
@@ -362,6 +395,7 @@ impl NakInstance {
         context: FrameContext,
         input: &[u8],
         instruction_limit: u32,
+        takes_samples: bool,
     ) -> Result<u32, GuestFault> {
         if let Some(fault) = self.fault {
             cold_path();
@@ -421,7 +455,7 @@ impl NakInstance {
             .expect("the FrameContext and the input region lie inside the committed Frame Arena");
         self.host_input_bytes = host_input_bytes;
         self.has_rendered = true;
-        let result = self.call_guest(l.frame_arena_offset, instruction_limit);
+        let result = self.call_guest(l.frame_arena_offset, instruction_limit, takes_samples);
         if let Err(fault) = result {
             cold_path();
             self.fault = Some(fault);
@@ -430,11 +464,18 @@ impl NakInstance {
         result
     }
 
-    fn call_guest(&mut self, a0: u32, fuel: u32) -> Result<u32, GuestFault> {
+    #[cfg_attr(
+        not(target_arch = "x86_64"),
+        expect(unused_variables, reason = "only the JIT takes samples")
+    )]
+    fn call_guest(&mut self, a0: u32, fuel: u32, takes_samples: bool) -> Result<u32, GuestFault> {
         #[cfg(target_arch = "x86_64")]
         if self.is_jit_chosen
             && let Some(native) = &mut self.native
         {
+            if !takes_samples {
+                return native.call(&mut self.cpu, &mut self.mem, a0, fuel);
+            }
             // The ranking of the last window of samples is compiled at the start of the next call, so the frame that
             // took the samples does not pay for the translation too
             if let Some(ranking) = self.sampler.pending_ranking.take()
@@ -604,6 +645,18 @@ impl Sampler {
     }
 }
 
+#[derive(Default)]
+pub struct KeptPages {
+    offsets: Vec<u32>,
+    bytes: Vec<u8>,
+}
+
+impl KeptPages {
+    pub fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
 /// One guest instance's 4 GB Arena, reserved `PAGE_NOACCESS` / `PROT_NONE` with only the sections
 /// of its `SectionLayout` committed.
 struct MmuSandbox {
@@ -682,6 +735,68 @@ impl MmuSandbox {
         // @SAFETY `translate_address` proved all `size` bytes are committed and writable, and `bytes` lives in Host
         // memory outside the Arena
         unsafe { ptr.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+        Ok(())
+    }
+
+    // @PERF A read commits an empty page to the working set on Windows, so each chunk gives its empty pages back
+    // before the next one is read. A copy of the whole 64 MB heap of the viewer raised the program from 26 to 90 MB
+    // for good
+    fn keep_pages(&mut self) -> Result<KeptPages, SandboxTrap> {
+        let mut kept = KeptPages::default();
+        let mut page = EMPTY_PAGE;
+        for section in self.lasting_sections() {
+            for start in section.clone().step_by(KEPT_CHUNK_BYTES as usize) {
+                let end = section.end.min(start + KEPT_CHUNK_BYTES);
+                let first = kept.offsets.len();
+                for offset in (start..end).step_by(OS_PAGE_BYTES as usize) {
+                    let from = self.translate_address(offset, OS_PAGE_BYTES, false)?;
+                    // @SAFETY `translate_address` proved the page committed and readable, and `page` is as long as it
+                    unsafe { copy_from_guest(page.as_mut_ptr(), from, page.len()) };
+                    if page != EMPTY_PAGE {
+                        kept.offsets.push(offset);
+                        kept.bytes.extend_from_slice(&page);
+                    }
+                }
+                self.reset_pages_between(start..end, &kept.offsets[first..])?;
+            }
+        }
+        Ok(kept)
+    }
+
+    fn return_pages(&mut self, kept: &KeptPages) -> Result<(), SandboxTrap> {
+        for section in self.lasting_sections() {
+            let [first, end] =
+                [section.start, section.end].map(|at| kept.offsets.partition_point(|&offset| offset < at));
+            self.reset_pages_between(section, &kept.offsets[first..end])?;
+        }
+        let (pages, _) = kept.bytes.as_chunks::<{ OS_PAGE_BYTES as usize }>();
+        (kept.offsets.iter().zip(pages)).try_for_each(|(&offset, page)| self.store_bytes(offset, page))
+    }
+
+    fn lasting_sections(&self) -> [Range<u32>; 2] {
+        let l = &self.layout;
+        [
+            l.data_offset..l.data_offset + l.data_bss_size.next_multiple_of(OS_PAGE_BYTES),
+            l.heap_offset..l.heap_offset + l.heap_size,
+        ]
+    }
+
+    /// The offsets of `kept` are sorted and lie inside `pages`.
+    fn reset_pages_between(&mut self, pages: Range<u32>, kept: &[u32]) -> Result<(), SandboxTrap> {
+        let mut start = pages.start;
+        for &offset in kept.iter().chain([&pages.end]) {
+            if start < offset {
+                let size = offset - start;
+                let address = self.translate_address(start, size, true)?;
+                // @SAFETY `translate_address` proved the whole pages from `start` to `offset` committed and writable
+                unsafe { os::reset_pages(address, size as usize) }.map_err(|_| SandboxTrap::MemoryAccessViolation {
+                    address: start,
+                    size,
+                    is_write: true,
+                })?;
+            }
+            start = offset + OS_PAGE_BYTES;
+        }
         Ok(())
     }
 
@@ -2030,8 +2145,8 @@ mod os {
     use core::ptr::NonNull;
     use std::io;
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree,
-        VirtualProtect,
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree, VirtualProtect,
     };
 
     pub(super) fn reserve(len: usize) -> io::Result<NonNull<u8>> {
@@ -2048,6 +2163,15 @@ mod os {
         } else {
             Ok(())
         }
+    }
+
+    pub(super) unsafe fn reset_pages(address: *mut u8, len: usize) -> io::Result<()> {
+        // @SAFETY The caller guarantees `[address, address + len)` is committed inside our reservation, whole pages of it.
+        if unsafe { VirtualFree(address.cast(), len, MEM_DECOMMIT) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // @SAFETY The same range, which is still inside our reservation.
+        unsafe { commit_rw(address, len) }
     }
 
     pub(super) unsafe fn protect_readonly(address: *mut u8, len: usize) -> io::Result<()> {
@@ -2165,6 +2289,27 @@ mod os {
     pub(super) unsafe fn commit_rw(address: *mut u8, len: usize) -> io::Result<()> {
         // @SAFETY The caller guarantees `[address, address + len)` is page-aligned inside our own mapping.
         unsafe { protect(address, len, libc::PROT_READ | libc::PROT_WRITE) }
+    }
+
+    // A new mapping reads as zeros on every Unix, while `MADV_DONTNEED` can keep the old bytes on macOS
+    pub(super) unsafe fn reset_pages(address: *mut u8, len: usize) -> io::Result<()> {
+        // @SAFETY The caller guarantees `[address, address + len)` is page-aligned inside our mapping, and `MAP_FIXED`
+        // replaces exactly that range.
+        let ptr = unsafe {
+            libc::mmap(
+                address.cast(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
     }
 
     pub(super) unsafe fn protect_readonly(address: *mut u8, len: usize) -> io::Result<()> {
@@ -2343,6 +2488,12 @@ mod os {
     }
 
     pub(super) unsafe fn commit_rw(_address: *mut u8, _len: usize) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub(super) unsafe fn reset_pages(address: *mut u8, len: usize) -> io::Result<()> {
+        // @SAFETY The caller guarantees `[address, address + len)` is inside the allocation of `reserve`
+        unsafe { address.write_bytes(0, len) };
         Ok(())
     }
 
@@ -2867,6 +3018,56 @@ mod tests {
                     "{len} bytes from offset {start}"
                 );
             }
+        }
+    }
+
+    // Catches a page written after the copy that keeps its bytes, a kept page or counter that keeps the change of a
+    // test render, and a fault of a test render that stops the guest
+    #[test]
+    fn test_renders_leave_the_memory_of_the_guest_as_it_was() {
+        let mut header = test_header(48, 0, 4);
+        // Miri copies the memory of a guest byte by byte, so a heap of whole chunks takes minutes there
+        let stride = if cfg!(miri) { OS_PAGE_BYTES } else { KEPT_CHUNK_BYTES };
+        header.heap_size = 4 * stride;
+        let l = SectionLayout::from_header(&header).unwrap();
+        // Each run adds 1 to the word of .data, writes it to the heap at that many strides, and panics at 3
+        let code = [
+            u(LUI, T0, l.data_offset >> 12),
+            i(LW, T1, T0, 0),
+            i(ADDI, T1, T1, 1),
+            s(SW, T0, T1, 0),
+            u(LUI, T2, l.heap_offset >> 12),
+            i(SLLI, T3, T1, stride.ilog2() as i32),
+            r(ADD, T2, T2, T3),
+            s(SW, T2, T1, 0),
+            i(ADDI, T3, ZERO, 3),
+            b(BNE, T1, T3, 8),
+            UNIMP,
+            ret(),
+        ];
+        let payload = [code.map(u32::to_le_bytes).as_flattened(), &[0; 4]].concat();
+        let image = signed_image(header, &payload);
+        let read_state = |instance: &NakInstance| {
+            let heap = [0, 1, 2, 3].map(|at| l.heap_offset + at * stride);
+            let load = |address| u32::from_le_bytes(instance.mem.load(address).unwrap());
+            (load(l.data_offset), heap.map(load))
+        };
+        for uses_jit in [true, false] {
+            let mut instance = NakInstance::new(&verify_nak(&image).unwrap()).unwrap();
+            if !uses_jit {
+                instance.switch_engine();
+            }
+            instance.run_render(FrameContext::default(), &[]).unwrap();
+            let kept = instance.keep_pages().unwrap();
+            for _ in 0..2 {
+                let mut run = || instance.run_test_render(FrameContext::default(), &[], MAX_FRAME_INSTRUCTIONS);
+                assert!(run().is_ok());
+                assert_eq!(run().unwrap_err().trap, SandboxTrap::GuestPanic);
+                instance.return_pages(&kept).unwrap();
+                assert_eq!(read_state(&instance), (1, [0, 1, 0, 0]));
+            }
+            instance.run_render(FrameContext::default(), &[]).unwrap();
+            assert_eq!(read_state(&instance), (2, [0, 1, 2, 0]));
         }
     }
 

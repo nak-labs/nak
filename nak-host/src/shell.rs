@@ -1037,6 +1037,7 @@ impl Shell {
                 let has_pointer = pointer_view == Some(index);
                 self.dispatch_view_render(index, view_rect, has_pointer, clock_us, false);
             }
+            self.send_reading(index, clock_us);
         }
         let views = || self.tabs.iter().flat_map(|tab| &tab.views);
         (slot.images).retire_ended_views(|view_serial| views().any(|view| view.serial() == view_serial));
@@ -2552,6 +2553,11 @@ impl Shell {
         if job.is_hidden() {
             return self.adopt_hidden_job(tab_index, index, job);
         }
+        if job.is_reading() {
+            let now_us = self.calculate_clock_us(Instant::now());
+            self.tabs[tab_index].views[index].adopt_reading(job, now_us);
+            return false;
+        }
         let deadlines = self.render_deadlines;
         let view = &mut self.tabs[tab_index].views[index];
         let title = view.format_title().into_owned();
@@ -2657,7 +2663,22 @@ impl Shell {
         self.push_environment(environment)
     }
 
+    fn send_reading(&mut self, index: usize, clock_us: u64) {
+        if !self.view(index).is_reading_due(clock_us) || self.has_unsent_input(index) {
+            return;
+        }
+        let wall_clock_ms = self.read_wall_clock_ms();
+        if let Some(job) = self.view_mut(index).dispatch_reading(clock_us, wall_clock_ms) {
+            self.workers.send_job(job);
+        }
+    }
+
     fn adopt_view_job(&mut self, index: usize, job: RenderJob) {
+        if job.is_reading() {
+            let now_us = self.calculate_clock_us(Instant::now());
+            self.view_mut(index).adopt_reading(job, now_us);
+            return;
+        }
         if job.is_hidden() {
             self.adopt_hidden_job(self.active, index, job);
             return;
@@ -2730,7 +2751,11 @@ impl Shell {
         let view = self.view(index);
         // @PERF A View whose last job ran past the deadline sends its next one before its frame is solved, so its
         // render runs beside the solve, the present and the pacing wait
-        let wants_redraw = (view.is_redraw_due(clock_us) || self.has_unsent_input(index))
+        let has_unsent_input = self.has_unsent_input(index);
+        // A View past the deadline sends its next job before the solve, so it skips one redraw when a reading is due
+        let yields_to_reading = view.renders_past_deadline() && !has_unsent_input && view.is_reading_due(clock_us);
+        let wants_redraw = (view.is_redraw_due(clock_us) || has_unsent_input)
+            && !yields_to_reading
             && (!view.has_unsolved_frame() || view.renders_past_deadline());
         // @PERF A change of the hover renders only a guest whose last frame read a hover, and every other guest
         // keeps its frame while the Host paints the declared states
@@ -2853,7 +2878,8 @@ impl Shell {
             .filter(|view| view.is_running() && !view.is_in_flight() && !view.is_hidden())
             .flat_map(|view| {
                 let hold_until_us = view.find_hold_until_us().unwrap_or(0);
-                [view.redraw_at_us(), view.wake_at_us(), hold_until_us]
+                let reading_at_us = view.find_reading_at_us().unwrap_or(0);
+                [view.redraw_at_us(), view.wake_at_us(), hold_until_us, reading_at_us]
             })
     }
 

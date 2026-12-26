@@ -685,7 +685,7 @@ fn measure_list_place_and_emit_at_two_scrolls(is_virtual: bool) {
             |record| solver.calculate_max_scroll(record),
             false,
         );
-        black_box(solver.build_watch_entries(&sent, &mut watches));
+        black_box(solver.build_watch_entries(&sent, None, &mut watches));
         if sent.is_empty() {
             sent.clone_from(&watches);
         }
@@ -727,7 +727,7 @@ fn measure_list_with_a_new_range_in_every_frame(is_virtual: bool) {
             |record| solver.calculate_max_scroll(record),
             false,
         );
-        black_box(solver.build_watch_entries(&sent, &mut watches));
+        black_box(solver.build_watch_entries(&sent, None, &mut watches));
         sent.clone_from(&watches);
         solver.elements().len() as u64
     };

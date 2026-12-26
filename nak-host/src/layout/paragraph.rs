@@ -252,6 +252,29 @@ impl CapturedFrame {
         self.inline_kinds.get(index).is_some_and(|&kind| (kind & kinds) != 0)
     }
 
+    /// Returns whether `index` continues the inline flow of `previous` in the same paragraph so copy concatenates them
+    /// without inserting a separator. Texts inside the same inline box or separated by an overlay return `false`, as do
+    /// texts nested deeper than `MAX_FLOW_CLIMB` containers between them.
+    pub(super) fn shares_paragraph_flow(&self, previous: usize, index: usize) -> bool {
+        let elements = self.elements();
+        let [mut left, mut right] = [previous, index];
+        if self.inline_kinds.is_empty() {
+            return false;
+        }
+        for _ in 0..MAX_FLOW_CLIMB {
+            if left == right {
+                return self.has_inline_kind(left, PARAGRAPH_FLOW);
+            }
+            let deeper = if left > right { &mut left } else { &mut right };
+            let element = &elements[*deeper];
+            if is_overlay(element.layout_flags) {
+                return false;
+            }
+            *deeper = element.parent_index as usize;
+        }
+        false
+    }
+
     /// Layout flags injected by `mark_paragraphs` that were absent in the app's element.
     pub(super) fn added_paragraph_flags(&self, index: usize) -> u32 {
         let added = |kind: u8, flag: u32| if self.has_inline_kind(index, kind) { flag } else { 0 };
@@ -844,29 +867,6 @@ impl LayoutSolver {
                     is_on_line: (origin_y + lines[line as usize].top..find_bottom(line)).contains(&y),
                 }
             })
-    }
-
-    /// Returns whether `index` continues the inline flow of `previous` in the same paragraph so copy concatenates them
-    /// without inserting a separator. Texts inside the same inline box or separated by an overlay return `false`, as do
-    /// texts nested deeper than `MAX_FLOW_CLIMB` containers between them.
-    pub(super) fn shares_paragraph_flow(&self, previous: usize, index: usize) -> bool {
-        let elements = self.frame.elements();
-        let [mut left, mut right] = [previous, index];
-        if self.frame.inline_kinds.is_empty() {
-            return false;
-        }
-        for _ in 0..MAX_FLOW_CLIMB {
-            if left == right {
-                return self.frame.has_inline_kind(left, PARAGRAPH_FLOW);
-            }
-            let deeper = if left > right { &mut left } else { &mut right };
-            let element = &elements[*deeper];
-            if is_overlay(element.layout_flags) {
-                return false;
-            }
-            *deeper = element.parent_index as usize;
-        }
-        false
     }
 
     fn find_outer_clip(&self, root: usize, view_rect: ClipRect) -> ClipRect {

@@ -59,7 +59,7 @@ pub(crate) fn play_nak(data: &[u8]) {
         ..FrameContext::default()
     };
     for _ in 0..RENDER_CALLS {
-        if instance.run_render_within(context, &[], RENDER_FUEL).is_err() {
+        if instance.run_render_within(context, &[], RENDER_FUEL, true).is_err() {
             return;
         }
     }

@@ -133,7 +133,8 @@ impl LayoutSolver {
                 let moves = (self.find_match_box(metrics)).map_or_else(Vec::new, |(index, rect)| {
                     self.collect_element_moves(index, Some(rect), [false; 2], scrolls)
                 });
-                TargetOutcome { moves, left: None }
+                let left = self.find_awaited_row().map(|_| ScrollTarget::ActiveMatch);
+                TargetOutcome { moves, left }
             }
         };
         let glides = scrolls.allows_target_glide() && scrolls.is_smooth;

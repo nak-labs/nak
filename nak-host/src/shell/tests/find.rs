@@ -6,6 +6,11 @@ const FIELD: u64 = id("find_test_field");
 const APP_SEARCH: u64 = id("search");
 const APP_NOTE: u64 = id("note");
 const APP_TOGGLE: u64 = id("toggle");
+const LIST_ADD: u64 = id("add");
+const LIST_BREAK: u64 = id("break");
+const LIST_SHORTEN: u64 = id("shorten");
+const BOARD_VIRTUAL: u64 = id("virtual");
+const BOARD_MASONRY: u64 = id("masonry");
 const FILLER: &str = "some words of a paragraph";
 
 // Catches a match over a bold run and a link that is missed, two blocks read as one word, a link that Enter does not
@@ -270,6 +275,170 @@ fn ctrl_f_goes_to_an_app_that_asks_for_it_and_shift_opens_the_bar_of_nak() {
     click_on(&mut shell, &mut buffers, APP_TOGGLE);
     assert_eq!(find_id(&mut shell, ModifiersState::CONTROL), Some(OPEN_FIND));
     assert_eq!(read_menu_keys(&shell, 0), "Ctrl+F");
+}
+
+// Catches a row outside the frame that is missing from the count, a word on screen that loses the first match to such a
+// row, a step that leaves the row out of sight or is lost while a reading is out, and a match that changes its number after
+// the list moved
+#[test]
+fn a_match_in_a_row_outside_the_frame_is_counted_and_comes_into_sight() {
+    let files = GuestFiles::write("find_long_list", 1);
+    let mut shell = open_workspace_guest(&files, "list");
+    let mut buffers = FrameBuffers::new();
+    draw_until_quiet(&mut shell, &mut buffers);
+
+    search(&mut shell, &mut buffers, "row 4990");
+    read_rows(&mut shell, &mut buffers);
+    assert_eq!(read_counter(&shell), "1/1");
+    assert!(shell.view(0).solver().active_match().is_none());
+    search(&mut shell, &mut buffers, "row 500");
+    assert_eq!(read_counter(&shell), "3/3");
+    search(&mut shell, &mut buffers, "row 4990");
+    draw_until_quiet(&mut shell, &mut buffers);
+    assert_in_sight(&shell);
+    assert_eq!(read_active_text(&shell), "Row 4990 after 0");
+
+    search(&mut shell, &mut buffers, "row 499");
+    draw_until_quiet(&mut shell, &mut buffers);
+    assert_eq!(read_counter(&shell), "2/11");
+    step(&mut shell, &mut buffers, -1);
+    draw_until_quiet(&mut shell, &mut buffers);
+    assert_in_sight(&shell);
+    assert_eq!(
+        (read_active_text(&shell), read_counter(&shell)),
+        ("Row 499 after 0", "1/11".to_owned())
+    );
+
+    advance_shell_clock(&mut shell, Duration::from_secs(3600));
+    buffers.draw(&mut shell);
+    assert!(shell.workers.has_jobs_in_flight());
+    step(&mut shell, &mut buffers, -1);
+    buffers.draw(&mut shell);
+    draw_until_quiet(&mut shell, &mut buffers);
+    assert_in_sight(&shell);
+    assert_eq!(read_active_text(&shell), "Row 4999 after 0");
+}
+
+// Catches a card that a reading of lanes counts twice or misses, and a step that asks an app that ignores the anchor
+// for the wrong place
+#[test]
+fn every_card_of_a_virtual_masonry_is_counted_once_and_a_far_one_comes_into_sight() {
+    let files = GuestFiles::write("find_masonry", 1);
+    let mut shell = open_workspace_guest(&files, "dashboard");
+    let mut buffers = FrameBuffers::new();
+    draw_until_quiet(&mut shell, &mut buffers);
+    let count_open = |shell: &mut Shell, buffers: &mut FrameBuffers| {
+        search(shell, buffers, "open");
+        read_rows(shell, buffers);
+        shell.view(0).solver().page_find().unwrap().count()
+    };
+    let in_every_card = count_open(&mut shell, &mut buffers);
+    shell.apply_escape();
+    for toggle in [BOARD_VIRTUAL, BOARD_MASONRY] {
+        click_view_element(&mut shell, &mut buffers, toggle);
+        draw_until_quiet(&mut shell, &mut buffers);
+    }
+    assert_eq!(count_open(&mut shell, &mut buffers), in_every_card);
+    assert!(!shell.view(0).solver().page_find().unwrap().is_cut());
+    let start = shell.view(0).read_root_scroll();
+    shell.view_mut(0).step_find(in_every_card as isize / 2);
+    draw_until_quiet(&mut shell, &mut buffers);
+    assert_in_sight(&shell);
+    assert!(shell.view(0).read_root_scroll() > start + 10_000);
+}
+
+// Catches a reading that the app observes in its state, a second reading that restores the state of the first, and a crash
+// in a reading that stops the app, breaks a button or drops the rows read before it
+#[test]
+fn an_app_keeps_its_state_through_a_reading_and_survives_a_crash_in_one() {
+    let files = GuestFiles::write("find_list_state", 1);
+    let mut shell = open_workspace_guest(&files, "list");
+    let mut buffers = FrameBuffers::new();
+    draw_until_quiet(&mut shell, &mut buffers);
+    let last_row = read_line(&shell, "Last row ");
+    search(&mut shell, &mut buffers, "after 0");
+    read_rows(&mut shell, &mut buffers);
+    assert_eq!(read_counter(&shell), "1/5000");
+    click_list(&mut shell, &mut buffers, LIST_ADD);
+    assert_eq!(read_line(&shell, "Last row "), last_row);
+    read_rows(&mut shell, &mut buffers);
+    assert_eq!(read_counter(&shell), "No results");
+    search(&mut shell, &mut buffers, "after 1");
+    assert_eq!(read_counter(&shell), "1/5000");
+
+    click_list(&mut shell, &mut buffers, LIST_BREAK);
+    read_rows(&mut shell, &mut buffers);
+    let find = shell.view(0).solver().page_find().unwrap();
+    assert!(find.is_cut() && (300..=400).contains(&find.count()), "{}", find.count());
+    click_list(&mut shell, &mut buffers, LIST_ADD);
+    assert!(has_text(&shell, "Clicks 2"));
+}
+
+// Catches a step to a row that lost its match or left the list, which keeps the app rendering or stops every later reading,
+// a match that is lost when the frame of a step has the whole list, and old rows in the count of a list that got short
+#[test]
+fn a_step_ends_when_the_list_changed_after_its_reading() {
+    let files = GuestFiles::write("find_list_change", 1);
+    let mut shell = open_workspace_guest(&files, "list");
+    let mut buffers = FrameBuffers::new();
+    draw_until_quiet(&mut shell, &mut buffers);
+
+    search(&mut shell, &mut buffers, "after 0");
+    read_rows(&mut shell, &mut buffers);
+    click_view_element(&mut shell, &mut buffers, LIST_ADD);
+    step(&mut shell, &mut buffers, 1);
+    draw_until_quiet(&mut shell, &mut buffers);
+    let frames = read_line(&shell, "Frames ");
+    draw_until_quiet(&mut shell, &mut buffers);
+    assert_eq!(read_line(&shell, "Frames "), frames);
+
+    search(&mut shell, &mut buffers, "row 4990");
+    read_rows(&mut shell, &mut buffers);
+    click_view_element(&mut shell, &mut buffers, LIST_SHORTEN);
+    for _ in 0..2 {
+        step(&mut shell, &mut buffers, 1);
+        draw_until_quiet(&mut shell, &mut buffers);
+    }
+    read_rows(&mut shell, &mut buffers);
+    assert_eq!(read_counter(&shell), "No results");
+
+    search(&mut shell, &mut buffers, "row 60");
+    assert_eq!(read_counter(&shell), "1/1");
+    step(&mut shell, &mut buffers, 1);
+    draw_until_quiet(&mut shell, &mut buffers);
+    assert_in_sight(&shell);
+    assert_eq!(read_active_text(&shell), "Row 60 after 1");
+
+    search(&mut shell, &mut buffers, "after 1");
+    assert_eq!(read_counter(&shell).split_once('/').unwrap().1, "60");
+    click_list(&mut shell, &mut buffers, LIST_SHORTEN);
+    assert_eq!(read_counter(&shell).split_once('/').unwrap().1, "3");
+}
+
+fn click_list(shell: &mut Shell, buffers: &mut FrameBuffers, id: u64) {
+    click_view_element(shell, buffers, id);
+    draw_until_quiet(shell, buffers);
+}
+
+fn read_line(shell: &Shell, name: &str) -> String {
+    let solver = shell.view(0).solver();
+    let mut texts = (0..solver.elements().len()).map(|index| solver.element_text(index));
+    texts.find(|text| text.starts_with(name)).unwrap().to_owned()
+}
+
+fn draw_until_quiet(shell: &mut Shell, buffers: &mut FrameBuffers) {
+    for _ in 0..4 {
+        buffers.draw(shell);
+        while wait_for_arrivals(shell) {
+            buffers.draw(shell);
+        }
+    }
+}
+
+// The clock goes past the rest between two readings, so the one of the frame on screen starts at once
+fn read_rows(shell: &mut Shell, buffers: &mut FrameBuffers) {
+    advance_shell_clock(shell, Duration::from_secs(3600));
+    draw_until_quiet(shell, buffers);
 }
 
 fn build_line(parent_index: u32, width: u16, text: &str) -> UiElement {

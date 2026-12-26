@@ -86,9 +86,18 @@ pub struct EncodedImages {
     inline_levels      : Vec<DecodedEntry>,
     dead_generations   : Vec<EncodedId>,
     broken_lines       : Vec<String>,
+    is_for_text        : bool,
 }
 
 impl EncodedImages {
+    /// For frames read for their text. A picture does not have a size there, and its bytes are not read.
+    pub(crate) fn for_text() -> Self {
+        Self {
+            is_for_text: true,
+            ..Self::default()
+        }
+    }
+
     /// Opens the frame of Pass 0 at `now_us` of the clock of the Shell, and drops the entries whose clock reached
     /// `IMAGE_CLOCK`. The entries the last frame held do not have a clock, whatever time passed since that frame.
     pub(crate) fn start_frame(&mut self, now_us: u64) {
@@ -115,7 +124,7 @@ impl EncodedImages {
         readable_tail: u32,
         pictures: &mut Vec<EncodedPicture>,
     ) -> Result<u32, AppendError> {
-        if len == 0 {
+        if len == 0 || self.is_for_text {
             pictures.push(EncodedPicture {
                 size_word: 0,
                 is_path: false,
@@ -258,6 +267,7 @@ impl EncodedImages {
             last_generation: self.last_generation,
             dead_generations: mem::take(&mut self.dead_generations),
             broken_lines: mem::take(&mut self.broken_lines),
+            is_for_text: self.is_for_text,
             ..Self::default()
         };
     }

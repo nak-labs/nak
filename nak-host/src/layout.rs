@@ -88,6 +88,7 @@ pub use table::TableRefusal;
 use table::{FrameTables, INSIDE_TABLE, TABLE, TABLE_ROW};
 pub use top_layer::{GroupStep, OpenLayer, PressDismissals, TooltipTrigger};
 use top_layer::{TopLayer, lies_in};
+pub use unseen_text::{UnseenRow, UnseenText, build_row_request};
 
 mod anchor;
 mod app_colors;
@@ -103,6 +104,7 @@ mod sqe;
 mod sticky;
 mod table;
 mod top_layer;
+mod unseen_text;
 
 pub(crate) const OVERLAY: u32 = PLACEMENT_OVERLAY << PLACEMENT_SHIFT;
 pub(crate) const STICKY_BITS: u32 = (PLACEMENT_STICKY_Y | PLACEMENT_STICKY_X) << PLACEMENT_SHIFT;
@@ -117,6 +119,8 @@ pub(crate) const FONT_FACE_BITS: u16 = FONT_BOLD | FONT_ITALIC | FONT_MONO;
 const FONT_DECORATION_BITS: u16 = FONT_UNDERLINE | FONT_STRIKETHROUGH;
 const ELLIPSIS: &str = "\u{2026}";
 const MIN_CHARS_BEFORE_ELLIPSIS: usize = 3;
+// `VirtualRows::scroll_to_row` writes as much around its row, so a glide to the row stays over written rows
+const REQUESTED_VIEW_HEIGHTS: u32 = 4;
 const LINEAR_SENT_WATCHES: usize = 32;
 const BASELINE_CROSS: u32 = ALIGN_BASELINE << CROSS_ALIGN_SHIFT;
 // The bits of `layout_flags` this Host does not lay out yet, and the bits of the Host
@@ -1356,6 +1360,23 @@ impl CapturedFrame {
         bytemuck::cast_slice(&self.elements)
     }
 
+    pub fn element_text(&self, index: usize) -> &str {
+        let element = &self.elements()[index];
+        if element.text_len == 0 || is_pixels(element.layout_flags) {
+            return "";
+        }
+        let start = self.snap_text_offsets[index] as usize;
+        &self.text_scratch[start..start + (element.text_len as usize)]
+    }
+
+    pub fn output_flags(&self) -> u32 {
+        self.output_flags
+    }
+
+    pub fn bytes_used(&self) -> u32 {
+        self.frame_bytes_used
+    }
+
     /// The elements as the guest or the host sink wrote them, in logical pixels. At the default scale an element that follows
     /// a track holds after a solve the lengths of its last progress, and an element with a length of the View holds that
     /// length in pixels.
@@ -2311,7 +2332,12 @@ impl LayoutSolver {
     }
 
     /// Returns whether an entry runs the guest against `sent`, the entries of its last `render()`.
-    pub fn build_watch_entries(&self, sent: &[WatchEntry], out: &mut Vec<WatchEntry>) -> bool {
+    pub fn build_watch_entries(
+        &self,
+        sent: &[WatchEntry],
+        awaited: Option<UnseenRow>,
+        out: &mut Vec<WatchEntry>,
+    ) -> bool {
         out.clear();
         let Some(placed) = self.place_key else {
             return false;
@@ -2323,14 +2349,20 @@ impl LayoutSolver {
         }
         let mut wakes = false;
         for &index in &self.frame.watched {
-            let entry = self.build_watch_entry(index as usize, placed);
+            let mut entry = self.build_watch_entry(index as usize, placed);
             let last = if by_id.is_empty() {
                 sent.iter().find(|last| last.id == entry.id)
             } else {
                 let at = by_id.binary_search_by_key(&entry.id, |&(id, _)| id).ok();
                 at.map(|at| &sent[by_id[at].1])
             };
-            wakes |= self.is_waking_change(index as usize, &entry, last);
+            if let Some(row) = awaited.filter(|row| row.list == entry.id) {
+                let height = entry.height.saturating_mul(REQUESTED_VIEW_HEIGHTS);
+                entry = build_row_request(&entry, row.id, row.top, height, self.frame.scale_permille());
+                wakes |= last != Some(&entry);
+            } else {
+                wakes |= self.is_waking_change(index as usize, &entry, last);
+            }
             out.push(entry);
         }
         wakes
@@ -2376,12 +2408,7 @@ impl LayoutSolver {
     /// The text Pass 0 copied for the element `i`, without an IME preedit composed into it. A text input with `A11Y_PASSWORD`
     /// holds one `MASK_CHAR` for each character here, and `field_text` gives what its guest wrote.
     pub fn frame_text(&self, i: usize) -> &str {
-        let element = &self.frame.elements()[i];
-        if element.text_len == 0 || is_pixels(element.layout_flags) {
-            return "";
-        }
-        let start = self.frame.snap_text_offsets[i] as usize;
-        &self.frame.text_scratch[start..start + (element.text_len as usize)]
+        self.frame.element_text(i)
     }
 
     /// Whether the last solve hid an element with the id `id` in a compaction.
@@ -3089,7 +3116,7 @@ impl LayoutSolver {
                 selected.push_str(if is_in_cell { tabs } else { "" });
             } else if is_in_cell && !breaks.is_empty() {
                 selected.push_str(&breaks);
-            } else if let Some(previous) = previous.filter(|&previous| !self.shares_paragraph_flow(previous, i)) {
+            } else if let Some(previous) = previous.filter(|&previous| !self.frame.shares_paragraph_flow(previous, i)) {
                 // The rect of a run holds its padding, which can reach over the paragraph below
                 let [previous, rect] = [previous, i].map(|index| {
                     let is_run = self.frame.has_inline_kind(index, PARAGRAPH_RUN);
