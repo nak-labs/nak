@@ -83,6 +83,7 @@ pub struct App {
     next_title                : String,
     title_set_at              : Option<Instant>,
     taskbar_app_id            : Option<String>,
+    theme                     : Theme,
 
     cursor                    : CursorIcon,
     is_pointer_locked         : bool,
@@ -114,6 +115,7 @@ impl App {
         let mut title = String::new();
         shell.write_window_title(&mut title);
         let pacer = Pacer::new(shell.clone_wake());
+        let theme = find_window_theme(&shell);
         Self {
             shell,
             renderer: None,
@@ -136,6 +138,7 @@ impl App {
             next_title: String::new(),
             title_set_at: None,
             taskbar_app_id: None,
+            theme,
             cursor: CursorIcon::Default,
             is_pointer_locked: false,
             ime_focus: None,
@@ -205,7 +208,6 @@ impl ApplicationHandler for App {
                     }
                 }
             }
-            WindowEvent::ThemeChanged(theme) => self.apply_environment(theme == Theme::Dark),
             WindowEvent::ScaleFactorChanged {
                 scale_factor,
                 mut inner_size_writer,
@@ -329,6 +331,7 @@ impl ApplicationHandler for App {
         let pacer_wake = self.pacer.find_wake_time();
         let resize_wake = self.advance_resize_run(event_loop, now);
         let title_wake = self.update_title(now);
+        self.update_theme();
         self.update_taskbar_app();
         let resource_wake = self.free_due_resources(event_loop, now);
         self.update_pointer_lock();
@@ -379,8 +382,7 @@ impl App {
                 .fixed_scale_permille
                 .unwrap_or_else(|| calculate_scale_permille(window.scale_factor()).unwrap_or(DEFAULT_SCALE_PERMILLE));
             self.shell.set_scale(scale_permille);
-            let is_dark = window.theme() == Some(Theme::Dark);
-            self.shell.start_environment(read_environment(is_dark));
+            self.shell.start_environment(read_environment());
             if let Ok(handle) = window.window_handle() {
                 let raw = handle.as_raw();
                 self.is_x11 = matches!(raw, RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_));
@@ -453,9 +455,12 @@ impl App {
             None => INITIAL_SIZE.into(),
         };
         let app_id = self.shell.find_taskbar_app().map(|app| app.id);
+        // @WORKAROUND winit 0.30.13 on Windows gives the title bar the theme of the system at every change of a Windows
+        // setting, and only a window created with a theme keeps the one of `set_theme`. Remove once `set_theme` is enough
         let attributes = desktop::add_window_icons(
             Window::default_attributes()
                 .with_title(&self.title)
+                .with_theme(Some(self.theme))
                 .with_inner_size(size)
                 .with_visible(false),
             app_id.as_deref(),
@@ -875,6 +880,16 @@ impl App {
         None
     }
 
+    fn update_theme(&mut self) {
+        let theme = find_window_theme(&self.shell);
+        if theme != self.theme
+            && let Some(window) = &self.window
+        {
+            window.set_theme(Some(theme));
+            self.theme = theme;
+        }
+    }
+
     fn window_size(&self) -> Option<PhysicalSize<u32>> {
         self.window.as_ref().map(|window| window.inner_size())
     }
@@ -1119,9 +1134,8 @@ impl App {
 
     fn apply_os_changes(&mut self) {
         let changes = desktop::take_os_changes();
-        if changes.has_environment {
-            let is_dark = (self.window.as_ref()).is_some_and(|window| window.theme() == Some(Theme::Dark));
-            self.apply_environment(is_dark);
+        if changes.has_environment && self.shell.update_environment(read_environment()) {
+            self.request_redraw();
         }
         if changes.has_clock && self.shell.expire_timers() {
             self.request_redraw();
@@ -1137,12 +1151,6 @@ impl App {
         if let Some(scale_permille) = calculate_scale_permille(scale_factor)
             && self.shell.set_scale(scale_permille)
         {
-            self.request_redraw();
-        }
-    }
-
-    fn apply_environment(&mut self, is_dark: bool) {
-        if self.shell.update_environment(read_environment(is_dark)) {
             self.request_redraw();
         }
     }
@@ -1397,6 +1405,14 @@ fn should_pace_with_fifo(is_x11: bool, paces_redraw: bool, is_dragging: bool, ha
 
 fn is_rounded_to(asked: PhysicalSize<u32>, size: PhysicalSize<u32>) -> bool {
     asked.width.abs_diff(size.width) <= RESIZE_ROUNDING_PX && asked.height.abs_diff(size.height) <= RESIZE_ROUNDING_PX
+}
+
+fn find_window_theme(shell: &Shell) -> Theme {
+    if shell.uses_dark_theme() {
+        Theme::Dark
+    } else {
+        Theme::Light
+    }
 }
 
 fn read_refresh_period(monitor: Option<&MonitorHandle>) -> Duration {

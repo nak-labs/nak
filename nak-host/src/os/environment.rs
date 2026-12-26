@@ -3,9 +3,9 @@
 
 use crate::input_region::HostEnvironment;
 
-/// The environment of the user now, with `ENV_DARK` on Windows when the window has a dark theme.
-pub fn read_environment(is_dark: bool) -> HostEnvironment {
-    os::read_environment(is_dark)
+/// The environment of the user now.
+pub fn read_environment() -> HostEnvironment {
+    os::read_environment()
 }
 
 /// The offset of the local time from UTC now, in minutes, after a change of the time zone or of the season too.
@@ -23,7 +23,7 @@ mod os {
     };
     use windows_sys::core::BOOL;
 
-    use nak_abi::event::{ENV_DARK, ENV_HIGH_CONTRAST, ENV_REDUCED_MOTION};
+    use nak_abi::event::{ENV_HIGH_CONTRAST, ENV_REDUCED_MOTION};
 
     use crate::input_region::HostEnvironment;
 
@@ -31,7 +31,7 @@ mod os {
     const TIME_ZONE_ID_STANDARD: u32 = 1;
     const TIME_ZONE_ID_DAYLIGHT: u32 = 2;
 
-    pub(super) fn read_environment(is_dark: bool) -> HostEnvironment {
+    pub(super) fn read_environment() -> HostEnvironment {
         let mut locale = [0u16; LOCALE_NAME_MAX_LENGTH];
         let mut is_animated = BOOL::from(true);
         let mut contrast = HIGHCONTRASTW {
@@ -47,7 +47,7 @@ mod os {
             )
         };
         let locale_chars = usize::try_from(locale_len - 1).unwrap_or(0);
-        let mut env_flags = if is_dark { ENV_DARK } else { 0 };
+        let mut env_flags = 0;
         if has_animation && is_animated == 0 {
             env_flags |= ENV_REDUCED_MOTION;
         }
@@ -91,7 +91,7 @@ mod os {
 
     // The flags come from the Settings portal, because winit reads no theme on X11 and only the theme of the decorations
     // on Wayland
-    pub(super) fn read_environment(_is_dark: bool) -> HostEnvironment {
+    pub(super) fn read_environment() -> HostEnvironment {
         let locale = LOCALE_VARIABLES
             .iter()
             .filter_map(|name| env::var(name).ok())

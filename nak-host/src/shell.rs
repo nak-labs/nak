@@ -813,6 +813,10 @@ impl Shell {
         out.push_str(APP_NAME);
     }
 
+    pub fn uses_dark_theme(&self) -> bool {
+        self.settings.theme().is_dark
+    }
+
     pub fn render_opening_frame(&mut self, window_w: u32, window_h: u32) {
         let index = self.tab().active_view;
         if let Some(job) = self.dispatch_view_opening_frame(index, window_w, window_h, true) {
