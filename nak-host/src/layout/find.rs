@@ -21,10 +21,14 @@ use nak_abi::element::{
 };
 use nak_ui::with_alpha;
 
+use marks::MarkedBar;
+
+mod marks;
+
 pub const MAX_MATCHES: usize = 100_000;
 const MAX_READ_LISTS: usize = 64;
 // At least 3:1 against white and against the dark pages, since the Host does not know the background of an app
-const MATCH_COLOR: u32 = 0xD07A_00FF;
+pub const MATCH_COLOR: u32 = 0xD07A_00FF;
 const MATCH_FILL_ALPHA: u8 = 0x55;
 const ACTIVE_FRAME_PX: u32 = 2;
 const AROUND_BYTES: usize = 32;
@@ -70,6 +74,7 @@ pub struct PageFind {
     cut_lists        : Vec<u64>,
     /// The headers of closed sections in the search, without those of `UnseenText::quiet_headers`.
     closed_headers   : Vec<u64>,
+    header_elements  : Vec<usize>,
     /// The place in `closed_headers` of the header each section lies under, `None` for one that is open.
     section_headers  : Vec<Option<usize>>,
     read_serial      : u64,
@@ -86,6 +91,10 @@ pub struct PageFind {
     /// Whether the page did not scroll to the active match yet, so the first step goes to it when it is out of sight.
     awaits_reveal    : bool,
     shown_rect       : Option<ClipRect>,
+    /// The scrollbars with marks, in the order of their containers.
+    bars             : Vec<MarkedBar>,
+    /// The scale of the scrollbars when the marks were placed, 0 after a new search.
+    marks_scale      : u16,
     /// The id and text around the active match, which find it again in a new frame when it lies outside every block.
     near_id          : u64,
     around           : [String; 2],
@@ -354,6 +363,7 @@ impl LayoutSolver {
         let hidden = self.collect_hidden_parts();
         if find.is_stale || find.hidden != hidden {
             find.is_stale = false;
+            find.marks_scale = 0;
             find.hidden = hidden;
             let start = find.start.unwrap_or_else(|| self.find_reading_start(metrics));
             let old = find.active_frame_index().map(|at| (at, find.matches[at]));
@@ -519,6 +529,7 @@ impl LayoutSolver {
         find.matches.clear();
         find.cut_lists.clear();
         find.closed_headers.clear();
+        find.header_elements.clear();
         find.is_cut = false;
         let mut parts = ReadParts::default();
         let Some(matcher) = &mut find.matcher else {
@@ -545,6 +556,7 @@ impl LayoutSolver {
             if is_closed_header(element) && !is_inside && !find.unseen.quiet_headers.contains(&element.id) {
                 if parts.header_ends.len() < MAX_READ_HEADERS {
                     find.closed_headers.push(element.id);
+                    find.header_elements.push(index);
                     parts
                         .header_ends
                         .push(find_subtree_end(self.frame.elements(), index) - 1);

@@ -15,6 +15,8 @@ const STICKY_AXIS_BITS: [u32; 2] = [
 pub(super) struct StickyNode {
     pub(super) index: u32,
     pub(super) scrollers: [u32; 2],
+    /// How far down the last place moved the element from its place in the flow.
+    pub(super) stuck_y: i32,
 }
 
 impl LayoutSolver {
@@ -213,6 +215,7 @@ impl LayoutSolver {
             };
             position[axis] = at.clamp(-2 * i64::from(MAX_PX), MAX_PX.into()) as i32;
         }
+        self.frame.stickies[at].stuck_y = position[VERTICAL] - node.y;
         [self.scratch[index].x, self.scratch[index].y] = position;
     }
 

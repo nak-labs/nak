@@ -46,7 +46,7 @@ fn render(frame: &Frame, ui: &mut Ui, app: &mut App) {
         ui.text(Style::new(), ("Presses ", app.presses));
         ui.container(Style::new().row().gap(8), |ui| {
             let header = ui.style_button(WRAPPED, Variant::Ghost).expanded(app.is_wrapped);
-            ui.text(header, "In a row");
+            ui.text(header, "Beside a button");
             ui.button(OTHER, "Other button", Variant::Secondary);
         });
         ui.text(Style::new(), "Always shown");

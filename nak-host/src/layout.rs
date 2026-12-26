@@ -35,7 +35,7 @@ use bytemuck::{Pod, Zeroable};
 pub(crate) use deterministic_fonts::DeterministicAtlas;
 #[cfg(any(test, fuzzing))]
 pub(crate) use deterministic_fonts::DeterministicFonts;
-pub use find::{Awaited, MAX_MATCHES, PageFind, TextMatch};
+pub use find::{Awaited, MATCH_COLOR, MAX_MATCHES, PageFind, TextMatch};
 use nak_abi::element::{
     A11Y_DISABLED, A11Y_KNOWN_BITS, A11Y_MODAL, A11Y_PASSWORD, A11Y_READ_ONLY, A11Y_TAKES_POINTER,
     A11Y_TAKES_RIGHT_CLICK, A11Y_TOGGLED, A11Y_TOOLTIP_WHEN_CUT, ALIGN_BASELINE, ALIGN_CENTER, ALIGN_END,
@@ -2682,6 +2682,7 @@ impl LayoutSolver {
         }
         if self.page_find.is_some() {
             self.search_page(&mut fonts.metrics);
+            self.place_marks(has_measured, scrolls.chrome_scale_permille, &mut fonts.metrics);
         }
         if let Some(focus) = focused_field
             && let Some(index) = self.find_field_index(focus.id)

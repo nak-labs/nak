@@ -1,5 +1,6 @@
 use super::documents::{open_document, wait_until};
 use super::*;
+use crate::layout::MATCH_COLOR;
 use crate::shell::ui::FIND_COUNT_ID_NAME;
 
 const FIELD: u64 = id("find_test_field");
@@ -12,6 +13,8 @@ const LIST_SHORTEN: u64 = id("shorten");
 const BOARD_VIRTUAL: u64 = id("virtual");
 const SECTIONS_LOCK: u64 = id("lock");
 const BOARD_MASONRY: u64 = id("masonry");
+const SECTIONS_BOX: u64 = id("box");
+const SECTIONS_WRAPPED: u64 = id("wrapped");
 const FILLER: &str = "some words of a paragraph";
 
 // Catches a match over a bold run and a link that is missed, two blocks read as one word, a link that Enter does not
@@ -509,6 +512,37 @@ fn a_step_presses_a_header_once_whatever_the_app_does_with_it() {
     }
 }
 
+// Catches a match without a mark or with one at another place, whether its text is on screen, in a closed section, or in
+// a row outside the frame, a list that fills the bar of the page around it, and marks that stay at their old places
+// after the window gets smaller
+#[test]
+fn the_marks_on_the_scrollbars_lie_at_the_matches() {
+    let files = GuestFiles::write("find_marks", 1);
+    let mut shell = open_workspace_guest(&files, "sections");
+    let mut buffers = FrameBuffers::new();
+    draw_until_quiet(&mut shell, &mut buffers);
+    search(&mut shell, &mut buffers, "row");
+    read_unseen(&mut shell, &mut buffers);
+
+    let list_box = find_view_element(shell.view(0), SECTIONS_BOX);
+    let frame = buffers.draw(&mut shell);
+    let marks = read_marks(&shell, &buffers.primitives[..frame.primitive_count], list_box);
+    let end = shell.view(0).solver().scroll_containers()[1].content[VERTICAL];
+    let [first, last] = [marks[0][0], marks[marks.len() - 1][1]];
+    assert!(first < 60 && last > end - 60, "{marks:?} of {end}");
+
+    let frame = buffers.draw_at(&mut shell, 1280, 300);
+    let solver = shell.view(0).solver();
+    let header = find_view_element(shell.view(0), SECTIONS_WRAPPED);
+    let marks = read_marks(&shell, &buffers.primitives[..frame.primitive_count], 0);
+    assert_eq!(marks.len(), 2, "{marks:?}");
+    for (index, [top, bottom]) in iter::zip([header, list_box], marks) {
+        let rect = solver.node_rect(index);
+        let y = rect.y - solver.node_rect(0).y + shell.view(0).read_root_scroll();
+        assert!(y <= top && bottom <= y + rect.h, "{index}");
+    }
+}
+
 fn click_and_draw(shell: &mut Shell, buffers: &mut FrameBuffers, id: u64) {
     click_view_element(shell, buffers, id);
     draw_until_quiet(shell, buffers);
@@ -533,6 +567,22 @@ fn draw_until_quiet(shell: &mut Shell, buffers: &mut FrameBuffers) {
 fn read_unseen(shell: &mut Shell, buffers: &mut FrameBuffers) {
     advance_shell_clock(shell, Duration::from_secs(3600));
     draw_until_quiet(shell, buffers);
+}
+
+fn read_marks(shell: &Shell, drawn: &[GpuPrimitive], container: usize) -> Vec<[i32; 2]> {
+    let solver = shell.view(0).solver();
+    let band = solver.calculate_scroll_band(container, VERTICAL, shell.scale_permille());
+    let records = solver.scroll_containers();
+    let record = records
+        .iter()
+        .find(|record| record.index as usize == container)
+        .unwrap();
+    let to_content = |y: f32| (y as i32 - band.min_y) * record.content[VERTICAL] / (band.max_y - band.min_y);
+    let clip = solver.node_clip(container).pack_min();
+    (drawn.iter())
+        .filter(|primitive| primitive.bg_color == MATCH_COLOR && primitive.clip_min_xy == clip)
+        .map(|primitive| [primitive.pos[1], primitive.pos[1] + primitive.size[1]].map(to_content))
+        .collect()
 }
 
 fn build_line(parent_index: u32, width: u16, text: &str) -> UiElement {

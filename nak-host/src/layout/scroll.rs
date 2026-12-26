@@ -4,7 +4,7 @@
 
 use super::{
     Anchor, CapturedFrame, ClipRect, FontMetrics, HOST_HIDDEN, IdRefusal, LAYOUT_OPTIONAL, LayoutError, LayoutSolver,
-    MAX_PX, PointerHit, ScrollContainer, StickyNode, TopLayer, VirtualList, WrapLine, align_wrap_line,
+    MATCH_COLOR, MAX_PX, PointerHit, ScrollContainer, StickyNode, TopLayer, VirtualList, WrapLine, align_wrap_line,
     build_box_primitive, clamp_to_px, container_mode, has_keeps_scroll, is_baseline_row, is_fit_content_box,
     is_hover_layer, is_overlay, is_pixels, is_sticky, is_top_layer, measure_unwrapped_text, read_border_sides,
     read_size_bounds, takes_pointer,
@@ -752,6 +752,28 @@ impl LayoutSolver {
             };
             let clip = node.clip_rect;
             write(build_box_primitive(primitive, 0, x, y, w, h, clip, PRIM_KIND_BOX));
+            if axis == VERTICAL
+                && let Some(find) = &self.page_find
+            {
+                let mark_w = to_device_size(SCROLLBAR_HOT_THUMB_PX.into(), chrome_scale) as i32;
+                let mark_x = across_start + (across_end - across_start - mark_w) / 2;
+                let mark = UiElement {
+                    bg_color: MATCH_COLOR,
+                    ..UiElement::default()
+                };
+                for [top, h] in find.mark_boxes(open.index) {
+                    write(build_box_primitive(
+                        mark,
+                        0,
+                        mark_x,
+                        start + top,
+                        mark_w,
+                        h,
+                        clip,
+                        PRIM_KIND_BOX,
+                    ));
+                }
+            }
         }
     }
 
