@@ -2754,9 +2754,12 @@ impl Shell {
         let has_unsent_input = self.has_unsent_input(index);
         // A View past the deadline sends its next job before the solve, so it skips one redraw when a reading is due
         let yields_to_reading = view.renders_past_deadline() && !has_unsent_input && view.is_reading_due(clock_us);
+        // The press of a search waits for the solve of the adopted frame, so a redraw sent before it would go ahead of
+        // the press in every frame
+        let sends_unsolved = view.renders_past_deadline() && view.find_unsent_press().is_none();
         let wants_redraw = (view.is_redraw_due(clock_us) || has_unsent_input)
             && !yields_to_reading
-            && (!view.has_unsolved_frame() || view.renders_past_deadline());
+            && (!view.has_unsolved_frame() || sends_unsolved);
         // @PERF A change of the hover renders only a guest whose last frame read a hover, and every other guest
         // keeps its frame while the Host paints the declared states
         let input_changed = (view.wants_hover_wake() && hover_ids != view.input.hover_ids)
@@ -2865,6 +2868,7 @@ impl Shell {
             || view.has_unsent_completions()
             || view.has_unsent_file_change()
             || view.has_unsent_watch()
+            || view.find_unsent_press().is_some()
             || view.needs_shown_frame()
             || view.is_outside_valid_range(|| {
                 calculate_logical_viewport(self.calculate_view_rects()[index], view.scale_permille())

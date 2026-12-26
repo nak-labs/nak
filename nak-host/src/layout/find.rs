@@ -1,11 +1,12 @@
 //! Find in page, the matches of a query in the texts of a frame, the active one, its box and the paint of them all.
 
+use std::collections::{HashMap, HashSet};
 use std::iter;
 use std::mem;
 use std::ops::Range;
 
 use super::anchor::{find_subtree_end, skip_visible_subtree};
-use super::unseen_text::{UnseenRow, UnseenText};
+use super::unseen_text::{MAX_READ_HEADERS, NO_LIST, UnseenRow, UnseenText, is_closed_header, is_open_header};
 use super::{
     CapturedFrame, ClipRect, FontMetrics, HOST_HIDDEN, LayoutSolver, NodeRect, SizeMetrics, TextPos, clamp_to_i32,
     is_focusable, is_hover_layer, is_text_input, is_top_layer, write_flat_primitive,
@@ -61,18 +62,22 @@ pub struct PageFind {
     pub matches_case : bool,
     matcher          : Option<Matcher>,
     matches          : Vec<TextMatch>,
-    /// The element index of a match in `unseen_matches` is the number of its row.
+    /// The element index of a match in `unseen_matches` is the number of its block.
     unseen           : UnseenText,
     unseen_matches   : Vec<TextMatch>,
     is_cut           : bool,
     /// The lists in the search that left rows out of the frame.
     cut_lists        : Vec<u64>,
+    /// The headers of closed sections in the search, without those of `UnseenText::quiet_headers`.
+    closed_headers   : Vec<u64>,
+    /// The place in `closed_headers` of the header each section lies under, `None` for one that is open.
+    section_headers  : Vec<Option<usize>>,
     read_serial      : u64,
     order            : Vec<OrderedMatch>,
     /// The parts the last search left out, since a narrow View or a closed layer hid them.
     hidden           : Vec<u32>,
     active           : usize,
-    active_row       : Option<RowPlace>,
+    active_block     : Option<BlockPlace>,
     /// Where the person was reading, which the first match of a new query comes after. `None` until the next solve
     /// finds it.
     start            : Option<TextPos>,
@@ -81,7 +86,7 @@ pub struct PageFind {
     /// Whether the page did not scroll to the active match yet, so the first step goes to it when it is out of sight.
     awaits_reveal    : bool,
     shown_rect       : Option<ClipRect>,
-    /// The id and the text around the active match, which find it again in a new frame when it lies outside every row.
+    /// The id and text around the active match, which find it again in a new frame when it lies outside every block.
     near_id          : u64,
     around           : [String; 2],
 }
@@ -101,6 +106,14 @@ impl PageFind {
 
     pub fn cut_lists(&self) -> &[u64] {
         &self.cut_lists
+    }
+
+    pub fn closed_headers(&self) -> &[u64] {
+        &self.closed_headers
+    }
+
+    pub fn quiet_headers(&self) -> &HashSet<u64> {
+        &self.unseen.quiet_headers
     }
 
     pub fn read_serial(&self) -> u64 {
@@ -125,7 +138,6 @@ impl PageFind {
 
     pub(super) fn clear_matches(&mut self) {
         self.clear_order();
-        self.clear_shown();
         self.is_stale = false;
         self.pending_steps = 0;
         self.awaits_reveal = true;
@@ -134,11 +146,15 @@ impl PageFind {
     fn clear_order(&mut self) {
         self.matches.clear();
         self.order.clear();
-        self.active_row = None;
+        self.active_block = None;
+        self.shown_rect = None;
     }
 
     fn active_frame_index(&self) -> Option<usize> {
-        self.order.get(self.active)?.frame_match.map(|at| at as usize)
+        match self.order.get(self.active)?.found {
+            FoundIn::Frame(at) => Some(at as usize),
+            FoundIn::Block(_) => None,
+        }
     }
 
     fn search_unseen(&mut self) {
@@ -146,23 +162,42 @@ impl PageFind {
         let Some(matcher) = &mut self.matcher else {
             return;
         };
-        for number in 0..self.unseen.rows().len() {
+        for number in 0..self.unseen.count_blocks() {
             matcher.restart();
-            matcher.push_text(number, self.unseen.row_text(number), &mut self.unseen_matches);
+            matcher.push_text(number, self.unseen.block_text(number), &mut self.unseen_matches);
             if self.unseen_matches.len() == MAX_MATCHES {
                 return;
             }
         }
     }
 
-    fn find_row_place(&self, rank: usize) -> Option<RowPlace> {
-        let place = self.order.get(rank)?.place;
-        let row = self.unseen.rows().get(place.row? as usize)?;
-        Some(RowPlace {
-            list: row.list,
-            id: row.id,
-            nth: rank - self.order.partition_point(|entry| entry.place < place),
-        })
+    fn find_block_place(&self, rank: usize) -> Option<BlockPlace> {
+        let entry = self.order.get(rank)?;
+        let section = self.find_section(entry);
+        let [list, id] = match section {
+            Some(section) => [NO_LIST, self.unseen.sections()[section].header],
+            None => (self.unseen.rows().get(entry.place.row? as usize)).map(|row| [row.list, row.id])?,
+        };
+        let is_beside = |before: &&OrderedMatch| before.place == entry.place && self.find_section(before) == section;
+        let nth = self.order[..rank].iter().rev().take_while(is_beside).count();
+        Some(BlockPlace { list, id, nth })
+    }
+
+    fn link_sections(&mut self) {
+        let closed: HashMap<u64, usize> = iter::zip(self.closed_headers.iter().copied(), 0..).collect();
+        self.section_headers.clear();
+        for section in self.unseen.sections() {
+            let around = section.parent.and_then(|parent| self.section_headers[parent as usize]);
+            self.section_headers
+                .push(closed.get(&section.header).copied().or(around));
+        }
+    }
+
+    fn find_section(&self, entry: &OrderedMatch) -> Option<usize> {
+        match entry.found {
+            FoundIn::Frame(_) => None,
+            FoundIn::Block(number) => self.unseen.find_section_index(number as usize),
+        }
     }
 }
 
@@ -186,11 +221,19 @@ impl MatchPlace {
 #[derive(Copy, Clone)]
 struct OrderedMatch {
     place: MatchPlace,
-    frame_match: Option<u32>,
+    found: FoundIn,
 }
 
+/// The index of a match in `PageFind::matches`, or the number of its block.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum FoundIn {
+    Frame(u32),
+    Block(u32),
+}
+
+/// The match `nth` of the row `id` of `list`, or of the section of the header `id` when `list` is `NO_LIST`.
 #[derive(Copy, Clone)]
-struct RowPlace {
+struct BlockPlace {
     list: u64,
     id: u64,
     nth: usize,
@@ -199,6 +242,20 @@ struct RowPlace {
 struct ShownRow {
     elements: Range<usize>,
     place: MatchPlace,
+}
+
+/// The elements of `PageFind::cut_lists`, and the last element of each of `PageFind::closed_headers`.
+#[derive(Default)]
+struct ReadParts {
+    lists: Vec<usize>,
+    header_ends: Vec<usize>,
+}
+
+/// What the app has to write before the active match is in the frame. `Header` is a header to press.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Awaited {
+    Row(UnseenRow),
+    Header(u64),
 }
 
 impl LayoutSolver {
@@ -269,13 +326,15 @@ impl LayoutSolver {
             .filter(|_| self.solved_node_count != 0)
     }
 
-    pub fn find_awaited_row(&self) -> Option<UnseenRow> {
+    pub fn find_awaited(&self) -> Option<Awaited> {
         let find = (self.page_find.as_ref()).filter(|find| !find.awaits_solve() && !find.awaits_reveal)?;
-        let entry = find
-            .order
-            .get(find.active)
-            .filter(|entry| entry.frame_match.is_none())?;
-        find.unseen.rows().get(entry.place.row? as usize).copied()
+        let FoundIn::Block(number) = find.order.get(find.active)?.found else {
+            return None;
+        };
+        let Some(section) = find.unseen.find_section_index(number as usize) else {
+            return Some(Awaited::Row(find.unseen.rows()[number as usize]));
+        };
+        find.section_headers[section].map(|at| Awaited::Header(find.closed_headers[at]))
     }
 
     pub fn find_focusable_around(&self, index: usize) -> u64 {
@@ -298,17 +357,20 @@ impl LayoutSolver {
             find.hidden = hidden;
             let start = find.start.unwrap_or_else(|| self.find_reading_start(metrics));
             let old = find.active_frame_index().map(|at| (at, find.matches[at]));
-            let lists = self.collect_matches(&mut find);
-            let shown = self.order_matches(&mut find, &lists);
-            let kept = match (find.active_row, old) {
-                (Some(place), _) => self.find_row_match(&find, place),
+            let parts = self.collect_matches(&mut find);
+            let shown = self.order_matches(&mut find, &parts);
+            let kept = match (find.active_block, old) {
+                (Some(place), _) => self.find_block_match(&find, place),
                 (None, Some((near, _))) => self.find_active_again(&find, near),
                 (None, None) => None,
             };
-            // A row that came without its match does not bring the row of the next one, which could go on in every frame
-            find.awaits_reveal |= find.order.is_empty() || (kept.is_none() && find.active_row.is_some());
             let from = old.map_or(start, |(_, old)| old.start);
             find.active = kept.unwrap_or_else(|| find_next_rank(&find, &shown, from));
+            let is_in_section = (find.order.get(find.active)).is_some_and(|entry| find.find_section(entry).is_some());
+            // Only a step opens a section. A row or section that came without its match does not bring the next one,
+            // which could go on in every frame
+            find.awaits_reveal |=
+                find.order.is_empty() || (kept.is_none() && (find.active_block.is_some() || is_in_section));
             let kept = kept
                 .and_then(|_| find.active_frame_index())
                 .map(|at| find.matches[at].start);
@@ -330,7 +392,7 @@ impl LayoutSolver {
             find.active = (find.active as isize + steps).rem_euclid(find.count() as isize) as usize;
             find.start = (find.active_frame_index().map(|at| find.matches[at].start)).or(find.start);
         }
-        find.active_row = find.find_row_place(find.active);
+        find.active_block = find.find_block_place(find.active);
         if let Some(at) = find.active_frame_index() {
             let start = find.matches[at].start;
             find.near_id = self.find_near_id(start.element_index);
@@ -452,22 +514,40 @@ impl LayoutSolver {
         (self.compact.hidden.iter().copied()).chain(layers).collect()
     }
 
-    // Returns the lists of `cut_lists`, so the rows of a list inside a closed layer or a hidden part stay out of the count
-    fn collect_matches(&self, find: &mut PageFind) -> Vec<usize> {
+    // The rows of a list and the sections of a header inside a closed layer or a hidden part stay out of the count
+    fn collect_matches(&self, find: &mut PageFind) -> ReadParts {
         find.matches.clear();
         find.cut_lists.clear();
+        find.closed_headers.clear();
         find.is_cut = false;
-        let mut lists = Vec::new();
+        let mut parts = ReadParts::default();
         let Some(matcher) = &mut find.matcher else {
-            return lists;
+            return parts;
         };
         let scope = self.calculate_focus_scope_outside(&self.collect_hidden_spans());
         let mut previous = None;
         for index in (self.frame).searched_elements(scope, |index| self.is_layer_hidden(index)) {
-            if (self.frame.elements()[index].layout_flags & LAYOUT_HOST_VIRTUAL) != 0 && self.leaves_rows_out(index) {
-                if lists.len() < MAX_READ_LISTS && self.frame.watched.binary_search(&(index as u32)).is_ok() {
-                    find.cut_lists.push(self.frame.elements()[index].id);
-                    lists.push(index);
+            let element = &self.frame.elements()[index];
+            if (element.layout_flags & LAYOUT_HOST_VIRTUAL) != 0 && self.leaves_rows_out(index) {
+                if parts.lists.len() < MAX_READ_LISTS && self.frame.watched.binary_search(&(index as u32)).is_ok() {
+                    find.cut_lists.push(element.id);
+                    parts.lists.push(index);
+                } else {
+                    find.is_cut = true;
+                }
+            }
+            // The text of a section that was empty can come once the person opens it
+            if is_open_header(element) {
+                find.unseen.quiet_headers.remove(&element.id);
+            }
+            // @SECURITY A header inside another one stays out, so a frame of headers nested in each other stays linear
+            let is_inside = parts.header_ends.last().is_some_and(|&end| index <= end);
+            if is_closed_header(element) && !is_inside && !find.unseen.quiet_headers.contains(&element.id) {
+                if parts.header_ends.len() < MAX_READ_HEADERS {
+                    find.closed_headers.push(element.id);
+                    parts
+                        .header_ends
+                        .push(find_subtree_end(self.frame.elements(), index) - 1);
                 } else {
                     find.is_cut = true;
                 }
@@ -485,16 +565,16 @@ impl LayoutSolver {
                 break;
             }
         }
-        lists
+        parts
     }
 
     // The rows of a list keep the order of the reading whether the frame has them or not, so the number of a match
     // stays the same while the list scrolls
-    fn order_matches(&self, find: &mut PageFind, lists: &[usize]) -> Vec<ShownRow> {
+    fn order_matches(&self, find: &mut PageFind, parts: &ReadParts) -> Vec<ShownRow> {
         find.order.clear();
         let elements = self.frame.elements();
         let mut shown = Vec::new();
-        for &list in lists.iter().filter(|_| !find.unseen.rows().is_empty()) {
+        for &list in parts.lists.iter().filter(|_| !find.unseen.rows().is_empty()) {
             let (rows, _) = self.frame.collect_rows(list);
             shown.extend(rows.into_iter().map(|row| ShownRow {
                 place: MatchPlace {
@@ -505,38 +585,37 @@ impl LayoutSolver {
             }));
         }
         shown.sort_by_key(|row| row.elements.start);
-        let mut open: Vec<&ShownRow> = Vec::new();
-        let mut rows = shown.iter().peekable();
-        for (at, found) in find.matches.iter().enumerate() {
-            let index = found.start.element_index;
-            while let Some(row) = rows.next_if(|row| row.elements.start <= index) {
-                open.push(row);
-            }
-            while open.pop_if(|row| row.elements.end <= index).is_some() {}
-            find.order.push(OrderedMatch {
-                place: open.last().map_or(MatchPlace::outside_rows(index), |row| row.place),
-                frame_match: Some(at as u32),
-            });
-        }
+        let starts = find.matches.iter().map(|found| found.start.element_index);
+        find.order.extend(
+            iter::zip(0.., find_places(&shown, starts)).map(|(at, place)| OrderedMatch {
+                place,
+                found: FoundIn::Frame(at),
+            }),
+        );
+        find.link_sections();
+        // The matches of a section come right after its header
+        let header_places: Vec<MatchPlace> = find_places(&shown, parts.header_ends.iter().copied()).collect();
         let mut shown_numbers: Vec<Option<u32>> = shown.iter().map(|row| row.place.row).collect();
         shown_numbers.sort_unstable();
         for found in &find.unseen_matches {
             let number = found.start.element_index;
             let row = Some(number as u32);
-            let id = find.unseen.rows()[number].list;
-            if let Some(at) = find.cut_lists.iter().position(|&list| list == id)
-                && shown_numbers.binary_search(&row).is_err()
-            {
-                find.order.push(OrderedMatch {
-                    place: MatchPlace {
-                        element: lists[at] as u32,
+            let place = match find.unseen.find_section_index(number) {
+                Some(section) => find.section_headers[section].map(|at| header_places[at]),
+                None => (find.cut_lists.iter())
+                    .position(|&list| list == find.unseen.rows()[number].list)
+                    .filter(|_| shown_numbers.binary_search(&row).is_err())
+                    .map(|at| MatchPlace {
+                        element: parts.lists[at] as u32,
                         row,
-                    },
-                    frame_match: None,
-                });
-            }
+                    }),
+            };
+            find.order.extend(place.map(|place| OrderedMatch {
+                place,
+                found: FoundIn::Block(number as u32),
+            }));
         }
-        find.is_cut |= (find.unseen.is_cut && !lists.is_empty())
+        find.is_cut |= (find.unseen.is_cut && !(parts.lists.is_empty() && parts.header_ends.is_empty()))
             || [&find.matches, &find.unseen_matches]
                 .iter()
                 .any(|matches| matches.len() == MAX_MATCHES);
@@ -547,27 +626,28 @@ impl LayoutSolver {
     }
 
     fn leaves_rows_out(&self, list: usize) -> bool {
-        let list = self
-            .frame
-            .find_virtual_list(list)
-            .map(|at| self.frame.virtual_lists[at]);
-        list.is_some_and(|list| list.above_h > 0 || list.below_h > 0)
+        (self.frame.find_virtual_list(list)).is_some_and(|at| self.frame.virtual_lists[at].leaves_rows_out())
     }
 
-    // The last match of the row when it has fewer now. A row in the frame is found by its id, since a list that has all its
-    // rows there and a row that the reading missed do not have a number
-    fn find_row_match(&self, find: &PageFind, RowPlace { list, id, nth }: RowPlace) -> Option<usize> {
+    // The last match of the block when it has fewer now. A row or section in the frame is found by its id, since a list
+    // that has all its rows there and a row that the reading missed do not have a number
+    fn find_block_match(&self, find: &PageFind, BlockPlace { list, id, nth }: BlockPlace) -> Option<usize> {
         let elements = self.frame.elements();
-        let shown = self
-            .find_element_by_ids(id, None)
-            .map_or(0..0, |row| row..find_subtree_end(elements, row));
         let number = find.unseen.find_number(list, id);
-        let is_in_row = |entry: &OrderedMatch| match entry.frame_match {
-            Some(at) => shown.contains(&find.matches[at as usize].start.element_index),
-            None => entry.place.row == number,
+        let section = number.and_then(|number| find.unseen.find_section_index(number as usize));
+        let shown = match (self.find_element_by_ids(id, None), section) {
+            (Some(header), Some(at)) if is_open_header(&elements[header]) => {
+                self.frame.find_section(header, &find.unseen.sections()[at])
+            }
+            (Some(row), None) if list != NO_LIST => row..find_subtree_end(elements, row),
+            _ => 0..0,
+        };
+        let is_in_block = |entry: &OrderedMatch| match entry.found {
+            FoundIn::Frame(at) => shown.contains(&find.matches[at as usize].start.element_index),
+            FoundIn::Block(at) => number == Some(at),
         };
         (0..find.order.len())
-            .filter(|&rank| is_in_row(&find.order[rank]))
+            .filter(|&rank| is_in_block(&find.order[rank]))
             .take(nth + 1)
             .last()
     }
@@ -580,7 +660,7 @@ impl LayoutSolver {
             .flat_map(|distance| [near.checked_sub(distance), near.checked_add(distance)])
             .flatten()
             .find(|&at| find.matches.get(at).is_some_and(is_same))?;
-        (find.order.iter()).position(|entry| entry.frame_match == Some(at as u32))
+        (find.order.iter()).position(|entry| entry.found == FoundIn::Frame(at as u32))
     }
 
     fn read_around(&self, pos: TextPos) -> [&str; 2] {
@@ -676,6 +756,19 @@ impl CapturedFrame {
     }
 }
 
+// The place of each of the ascending `indices`, the innermost row around it or else its element
+fn find_places(shown: &[ShownRow], indices: impl Iterator<Item = usize>) -> impl Iterator<Item = MatchPlace> {
+    let mut open: Vec<&ShownRow> = Vec::new();
+    let mut rows = shown.iter().peekable();
+    indices.map(move |index| {
+        while let Some(row) = rows.next_if(|row| row.elements.start <= index) {
+            open.push(row);
+        }
+        while open.pop_if(|row| row.elements.end <= index).is_some() {}
+        open.last().map_or(MatchPlace::outside_rows(index), |row| row.place)
+    })
+}
+
 fn find_next_rank(find: &PageFind, shown: &[ShownRow], from: TextPos) -> usize {
     let index = from.element_index;
     let row = shown.iter().rfind(|row| row.elements.contains(&index));
@@ -683,11 +776,15 @@ fn find_next_rank(find: &PageFind, shown: &[ShownRow], from: TextPos) -> usize {
     let order = &find.order;
     let next = order.partition_point(|entry| {
         let is_before = |at: u32| find.matches[at as usize].start < from;
-        entry.place < place || (entry.place == place && entry.frame_match.is_some_and(is_before))
+        entry.place < place || (entry.place == place && matches!(entry.found, FoundIn::Frame(at) if is_before(at)))
     });
-    // A match in the frame comes before a row outside it, except in the list the person reads
-    let is_near =
-        |&at: &usize| order[at].frame_match.is_some() || (row.is_some() && order[at].place.element == place.element);
+    // A match in the frame comes before one outside it, except for the rows of the list the person reads
+    let is_near = |&at: &usize| match order[at].found {
+        FoundIn::Frame(_) => true,
+        FoundIn::Block(_) => {
+            row.is_some() && order[at].place.element == place.element && find.find_section(&order[at]).is_none()
+        }
+    };
     (next..order.len())
         .chain(0..next)
         .find(is_near)

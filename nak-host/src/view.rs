@@ -24,8 +24,8 @@ use crate::glyphs::{HostFonts, TextMetrics};
 use crate::gpu_primitive::GpuPrimitive;
 use crate::input_region::{Completion, HostEnvironment, InputQueue, calculate_max_inserted, write_input_region};
 use crate::layout::{
-    AppColors, CapturedFrame, CaretTarget, ClipRect, FocusedField, HeaderOutput, LayoutError, LayoutSolveResult,
-    LayoutSolver, ScrollContainer, SqeList, TargetSolve, TextMatch, TextSelection, TooltipTrigger, UnseenRow,
+    AppColors, Awaited, CapturedFrame, CaretTarget, ClipRect, FocusedField, HeaderOutput, LayoutError,
+    LayoutSolveResult, LayoutSolver, ScrollContainer, SqeList, TargetSolve, TextMatch, TextSelection, TooltipTrigger,
     UnseenText, capture_header_output, capture_panic_lines,
 };
 use crate::link::{escape_target, resolve_route};
@@ -57,7 +57,6 @@ use asset_index::IndexArrival;
 use guest_net::RequestError;
 use history::{History, HistoryEntry, HistoryWrite, ViewAddress};
 use image_decodes::{DecodeRequest, ImageDecodes};
-use list_reading::ListReading;
 use nak_abi::frame::{
     DEFAULT_SCALE_PERMILLE, FRAME_HOVER_IDS, FRAME_INPUT_FILES_CHANGED, FRAME_INPUT_HIDDEN, FRAME_INPUT_RIGHT_CLICK,
     FRAME_INPUT_ROUTE_CHANGED, FRAME_INPUT_SHOWN, FRAME_INPUT_SUPPORTS_REQUEST_SEARCH, FRAME_INPUT_TEXT_EDITED,
@@ -83,15 +82,16 @@ use nak_pack::site::{
 use nak_pack::viewer::read_viewer_image;
 use nak_ui::{ScrollAlign, TextSpliceInput, Tone, Ui};
 use path_images::{CopyHeader, CopyTier, HeaderJob, PathImages, is_path_id};
+use unseen_reading::UnseenReading;
 
 mod asset_index;
 mod guest_net;
 pub mod history;
+mod unseen_reading;
 
 pub(crate) use guest_net::{CallOrigin, GuestNet, RoutePayload};
 pub use guest_net::{INDEX_ROW_OP, PICTURE_ROW_OP, RequestLog, RequestRow};
 pub(crate) mod image_decodes;
-mod list_reading;
 pub(crate) mod path_images;
 
 pub const SLOW_REDRAW_JOBS: u8 = 32;
@@ -465,7 +465,7 @@ pub struct View {
     watches                 : Vec<WatchEntry>,
     sent_watches            : Vec<WatchEntry>,
     has_unsent_watch        : bool,
-    row_request             : Option<RowRequest>,
+    find_request            : Option<FindRequest>,
     next_reading_at_us      : u64,
     sent_viewport           : [u16; 2],
     sent_scale              : u16,
@@ -877,13 +877,25 @@ impl View {
 
     pub fn find_reading_at_us(&self) -> Option<u64> {
         let is_due = self.solver.page_find().is_some_and(|find| {
-            !find.query.is_empty() && find.read_serial() != self.frame_serial && !find.cut_lists().is_empty()
+            !find.query.is_empty()
+                && find.read_serial() != self.frame_serial
+                && !(find.cut_lists().is_empty() && find.closed_headers().is_empty())
         });
         (is_due && self.accepts_guest_input() && !self.is_hidden).then_some(self.next_reading_at_us)
     }
 
+    /// The header of a closed section that a step has to press, which leaves with the next frame without a click.
+    pub fn find_unsent_press(&self) -> Option<u64> {
+        let is_current = (self.solver.page_find()).is_some_and(|find| !find.awaits_solve());
+        let request = (self.find_request).filter(|request| is_current && request.sent_serial.is_none())?;
+        match request.awaited {
+            Awaited::Header(id) if self.accepts_guest_input() => Some(id),
+            _ => None,
+        }
+    }
+
     pub fn is_reading_due(&self, clock_us: u64) -> bool {
-        self.row_request.is_none() && self.find_reading_at_us().is_some_and(|at_us| at_us <= clock_us)
+        self.find_request.is_none() && self.find_reading_at_us().is_some_and(|at_us| at_us <= clock_us)
     }
 
     /// The time the last frame of the guest asked to wake at, or 0.
@@ -1817,6 +1829,8 @@ impl View {
         let untold_route_change = self.find_untold_route_change();
         let is_running = self.is_running();
         let leaves_valid_range = self.is_outside_valid_range(|| [context.viewport_width, context.viewport_height]);
+        // A frame that waits for its solve can have the section open already, and a click of the person leaves first
+        let press = (self.find_unsent_press()).filter(|_| context.clicked_id == 0 && !self.has_unsolved_frame);
         let guest = match &mut self.source {
             ViewSource::Guest(guest) => guest,
             ViewSource::Page(_) | ViewSource::Catalog(_) => {
@@ -1833,6 +1847,7 @@ impl View {
         if !is_running || !matches!(guest.instance, InstanceState::Ready { .. }) {
             return None;
         }
+        context.clicked_id = press.unwrap_or(context.clicked_id);
         context.focused_id = focused_id;
         context.env_flags = self.input.env_flags;
         context.input_flags |= FRAME_INPUT_SUPPORTS_REQUEST_SEARCH;
@@ -1934,7 +1949,9 @@ impl View {
             && may_hold_now;
         self.sent_watches.clone_from(&self.watches);
         self.has_unsent_watch = false;
-        if let Some(request) = &mut self.row_request {
+        if let Some(request) = &mut self.find_request
+            && (press.is_some() || matches!(request.awaited, Awaited::Row(_)))
+        {
             request.sent_serial.get_or_insert(self.frame_serial);
         }
         if (input.departed_edits.front()).is_some_and(|field| field.expected_text.is_none() && field.pending_flags == 0)
@@ -1988,7 +2005,9 @@ impl View {
 
     pub fn dispatch_reading(&mut self, timestamp_us: u64, wall_clock_ms: u64) -> Option<RenderJob> {
         let context = self.build_context_off_screen(timestamp_us, wall_clock_ms);
-        let lists = self.solver.page_find()?.cut_lists().to_vec();
+        let find = self.solver.page_find()?;
+        let [lists, headers] = [find.cut_lists(), find.closed_headers()].map(<[u64]>::to_vec);
+        let text = UnseenText::new(find.quiet_headers().clone());
         let ViewSource::Guest(guest) = &mut self.source else {
             return None;
         };
@@ -1997,11 +2016,12 @@ impl View {
         }
         let mut job = guest.lend_job(context, false, false);
         job.app_theme = self.input.queue.app_theme;
-        job.reading = Some(Box::new(ListReading {
+        job.reading = Some(Box::new(UnseenReading {
             lists,
+            headers,
             watches: self.watches.clone(),
             route: guest.route.clone(),
-            text: UnseenText::default(),
+            text,
         }));
         Some(job)
     }
@@ -3441,7 +3461,7 @@ impl View {
             watches: Vec::new(),
             sent_watches: Vec::new(),
             has_unsent_watch: false,
-            row_request: None,
+            find_request: None,
             next_reading_at_us: 0,
             sent_viewport: [0; 2],
             sent_scale: DEFAULT_SCALE_PERMILLE,
@@ -3998,30 +4018,35 @@ impl View {
     }
 
     fn clear_match_target(&mut self) {
-        self.row_request = None;
+        self.find_request = None;
         if self.input.scrolls.target() == Some(&ScrollTarget::ActiveMatch) {
             self.input.scrolls.clear_target();
         }
     }
 
-    // The row the search waits for while its target stays armed. The target clears when a frame that left with the
-    // request comes to the screen without the row, skipping held frames and frames that left before the request
+    // The row or press the search waits for while its target stays armed. The target clears when a frame that left with
+    // the request comes to the screen without the match, skipping held frames and frames that left before the request
     #[cold]
     #[inline(never)]
-    fn update_row_request(&mut self, target: Option<&mut TargetOutcome>) -> Option<UnseenRow> {
+    fn update_find_request(&mut self, target: Option<&mut TargetOutcome>) {
         // A solve that did not place the elements again leaves the target as it was
         let armed = (target.as_deref()).map_or(self.input.scrolls.target(), |target| target.left.as_ref());
         let is_armed = armed == Some(&ScrollTarget::ActiveMatch);
-        let row = self.solver.find_awaited_row().filter(|_| is_armed);
-        let request = self.row_request.take().filter(|request| row == Some(request.row));
+        let awaited = self.solver.find_awaited().filter(|_| is_armed);
+        let request = self
+            .find_request
+            .take()
+            .filter(|request| awaited == Some(request.awaited));
         if (request.and_then(|request| request.sent_serial)).is_some_and(|serial| self.frame_serial > serial) {
             if let Some(target) = target {
                 target.left = None;
             }
-            return None;
+            return;
         }
-        self.row_request = request.or(row.map(|row| RowRequest { row, sent_serial: None }));
-        row
+        self.find_request = request.or(awaited.map(|awaited| FindRequest {
+            awaited,
+            sent_serial: None,
+        }));
     }
 
     // Returns whether the Host changed the route again while the job was out
@@ -4466,25 +4491,27 @@ impl View {
             self.has_passed_pixel_budget = true;
             self.console.push_host(PIXEL_BUDGET_LINE);
         }
+        if self.solver.page_find().is_some() {
+            self.update_find_request(target.as_deref_mut());
+        }
         // @PERF The View reads the watched boxes after the solve like the ring, so a frame with no `WATCH` pays two tests
         if self.solver.has_watches() || !self.watches.is_empty() {
-            let awaited = self
-                .solver
-                .page_find()
-                .is_some()
-                .then(|| self.update_row_request(target.as_deref_mut()))
-                .flatten();
-            self.has_unsent_watch = (self.solver).build_watch_entries(&self.sent_watches, awaited, &mut self.watches);
+            let row = match self.find_request.map(|request| request.awaited) {
+                Some(Awaited::Row(row)) => Some(row),
+                _ => None,
+            };
+            self.has_unsent_watch = (self.solver).build_watch_entries(&self.sent_watches, row, &mut self.watches);
             // A new request that the guest has already, after a step away from the row and back. The frame in flight answers
             // it, and without one the answer came without the row
             if !self.has_unsent_watch
-                && let Some(request) = self.row_request.filter(|request| request.sent_serial.is_none())
+                && row.is_some()
+                && let Some(request) = self.find_request.filter(|request| request.sent_serial.is_none())
             {
-                self.row_request = self.is_in_flight().then_some(RowRequest {
+                self.find_request = self.is_in_flight().then_some(FindRequest {
                     sent_serial: Some(self.frame_serial),
                     ..request
                 });
-                if self.row_request.is_none()
+                if self.find_request.is_none()
                     && let Some(target) = &mut target
                 {
                     target.left = None;
@@ -4969,7 +4996,7 @@ pub struct RenderJob {
     hidden_title        : String,
     route_count         : Option<u32>,
     has_push_activation : bool,
-    reading             : Option<Box<ListReading>>,
+    reading             : Option<Box<UnseenReading>>,
 
     may_hold            : bool,
     is_held             : bool,
@@ -5452,8 +5479,8 @@ enum ViewState {
 
 /// `sent_serial` is the serial of the frame on screen when the request left.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-struct RowRequest {
-    row: UnseenRow,
+struct FindRequest {
+    awaited: Awaited,
     sent_serial: Option<u64>,
 }
 

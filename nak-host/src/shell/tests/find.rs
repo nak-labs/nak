@@ -10,6 +10,7 @@ const LIST_ADD: u64 = id("add");
 const LIST_BREAK: u64 = id("break");
 const LIST_SHORTEN: u64 = id("shorten");
 const BOARD_VIRTUAL: u64 = id("virtual");
+const SECTIONS_LOCK: u64 = id("lock");
 const BOARD_MASONRY: u64 = id("masonry");
 const FILLER: &str = "some words of a paragraph";
 
@@ -100,8 +101,8 @@ fn the_bar_leaves_the_active_match_and_comes_back() {
     }
 }
 
-// Catches a frame with new text above the active match that moves to an equal paragraph under another heading, a step
-// that goes on from the old place, and a first step that skips the match of a text that arrived after its word was typed
+// Catches a frame with new text above the active match that moves to an equal paragraph under another heading or changes
+// its number, a step that goes on from the old place, and a first step that skips a section the person opened after typing
 #[test]
 fn a_frame_with_text_above_the_active_match_keeps_it() {
     let filler = format!("{FILLER}\n\n").repeat(8);
@@ -111,6 +112,7 @@ fn a_frame_with_text_above_the_active_match_keeps_it() {
     );
     let (mut shell, mut buffers) = open_text("shell-find-frame", &text);
     search(&mut shell, &mut buffers, "word");
+    read_unseen(&mut shell, &mut buffers);
     for _ in 0..9 {
         step(&mut shell, &mut buffers, 1);
     }
@@ -128,17 +130,11 @@ fn a_frame_with_text_above_the_active_match_keeps_it() {
     };
     open(&mut shell, &mut buffers, "More", "word word");
     assert_eq!(read_active_text(&shell), "word");
-    let shift = |counter: &str| {
-        let (active, count) = counter.split_once('/').unwrap();
-        [active, count].map(|number| number.parse::<usize>().unwrap() + 2)
-    };
-    let [active, count] = shift(&before);
-    assert_eq!(read_counter(&shell), format!("{active}/{count}"));
+    assert_eq!(read_counter(&shell), before);
     step(&mut shell, &mut buffers, 1);
     assert_eq!(read_active_text(&shell), FILLER);
 
     search(&mut shell, &mut buffers, "late");
-    assert_eq!(read_counter(&shell), "No results");
     open(&mut shell, &mut buffers, "Rest", "late late");
     step(&mut shell, &mut buffers, 1);
     assert_eq!(read_counter(&shell), "1/2");
@@ -288,7 +284,7 @@ fn a_match_in_a_row_outside_the_frame_is_counted_and_comes_into_sight() {
     draw_until_quiet(&mut shell, &mut buffers);
 
     search(&mut shell, &mut buffers, "row 4990");
-    read_rows(&mut shell, &mut buffers);
+    read_unseen(&mut shell, &mut buffers);
     assert_eq!(read_counter(&shell), "1/1");
     assert!(shell.view(0).solver().active_match().is_none());
     search(&mut shell, &mut buffers, "row 500");
@@ -329,7 +325,7 @@ fn every_card_of_a_virtual_masonry_is_counted_once_and_a_far_one_comes_into_sigh
     draw_until_quiet(&mut shell, &mut buffers);
     let count_open = |shell: &mut Shell, buffers: &mut FrameBuffers| {
         search(shell, buffers, "open");
-        read_rows(shell, buffers);
+        read_unseen(shell, buffers);
         shell.view(0).solver().page_find().unwrap().count()
     };
     let in_every_card = count_open(&mut shell, &mut buffers);
@@ -357,25 +353,26 @@ fn an_app_keeps_its_state_through_a_reading_and_survives_a_crash_in_one() {
     draw_until_quiet(&mut shell, &mut buffers);
     let last_row = read_line(&shell, "Last row ");
     search(&mut shell, &mut buffers, "after 0");
-    read_rows(&mut shell, &mut buffers);
+    read_unseen(&mut shell, &mut buffers);
     assert_eq!(read_counter(&shell), "1/5000");
-    click_list(&mut shell, &mut buffers, LIST_ADD);
+    click_and_draw(&mut shell, &mut buffers, LIST_ADD);
     assert_eq!(read_line(&shell, "Last row "), last_row);
-    read_rows(&mut shell, &mut buffers);
+    read_unseen(&mut shell, &mut buffers);
     assert_eq!(read_counter(&shell), "No results");
     search(&mut shell, &mut buffers, "after 1");
     assert_eq!(read_counter(&shell), "1/5000");
 
-    click_list(&mut shell, &mut buffers, LIST_BREAK);
-    read_rows(&mut shell, &mut buffers);
+    click_and_draw(&mut shell, &mut buffers, LIST_BREAK);
+    read_unseen(&mut shell, &mut buffers);
     let find = shell.view(0).solver().page_find().unwrap();
     assert!(find.is_cut() && (300..=400).contains(&find.count()), "{}", find.count());
-    click_list(&mut shell, &mut buffers, LIST_ADD);
+    click_and_draw(&mut shell, &mut buffers, LIST_ADD);
     assert!(has_text(&shell, "Clicks 2"));
 }
 
-// Catches a step to a row that lost its match or left the list, which keeps the app rendering or stops every later reading,
-// a match that is lost when the frame of a step has the whole list, and old rows in the count of a list that got short
+// Catches a step to a row that lost its match or left the list, which keeps the app rendering or stops every later
+// reading, a match lost when the frame of a step has the whole list, old rows in the count of a shortened list, and a
+// first step that skips the first match when the reading came after the word
 #[test]
 fn a_step_ends_when_the_list_changed_after_its_reading() {
     let files = GuestFiles::write("find_list_change", 1);
@@ -383,8 +380,14 @@ fn a_step_ends_when_the_list_changed_after_its_reading() {
     let mut buffers = FrameBuffers::new();
     draw_until_quiet(&mut shell, &mut buffers);
 
+    search(&mut shell, &mut buffers, "row 499");
+    read_unseen(&mut shell, &mut buffers);
+    step(&mut shell, &mut buffers, 1);
+    assert_eq!(read_counter(&shell), "1/11");
+    draw_until_quiet(&mut shell, &mut buffers);
+
     search(&mut shell, &mut buffers, "after 0");
-    read_rows(&mut shell, &mut buffers);
+    read_unseen(&mut shell, &mut buffers);
     click_view_element(&mut shell, &mut buffers, LIST_ADD);
     step(&mut shell, &mut buffers, 1);
     draw_until_quiet(&mut shell, &mut buffers);
@@ -393,13 +396,13 @@ fn a_step_ends_when_the_list_changed_after_its_reading() {
     assert_eq!(read_line(&shell, "Frames "), frames);
 
     search(&mut shell, &mut buffers, "row 4990");
-    read_rows(&mut shell, &mut buffers);
+    read_unseen(&mut shell, &mut buffers);
     click_view_element(&mut shell, &mut buffers, LIST_SHORTEN);
     for _ in 0..2 {
         step(&mut shell, &mut buffers, 1);
         draw_until_quiet(&mut shell, &mut buffers);
     }
-    read_rows(&mut shell, &mut buffers);
+    read_unseen(&mut shell, &mut buffers);
     assert_eq!(read_counter(&shell), "No results");
 
     search(&mut shell, &mut buffers, "row 60");
@@ -411,11 +414,102 @@ fn a_step_ends_when_the_list_changed_after_its_reading() {
 
     search(&mut shell, &mut buffers, "after 1");
     assert_eq!(read_counter(&shell).split_once('/').unwrap().1, "60");
-    click_list(&mut shell, &mut buffers, LIST_SHORTEN);
+    click_and_draw(&mut shell, &mut buffers, LIST_SHORTEN);
     assert_eq!(read_counter(&shell).split_once('/').unwrap().1, "3");
 }
 
-fn click_list(shell: &mut Shell, buffers: &mut FrameBuffers, id: u64) {
+// Catches a word of a closed section missing from the count, typing that opens a section or leaves a shown word for a
+// closed one, a step that opens only the outer one of two sections, and an Esc that leaves one open
+#[test]
+fn a_step_opens_the_closed_details_around_a_word_and_typing_does_not() {
+    let filler = format!("{FILLER}\n\n").repeat(60);
+    let inner = "<details>\n<summary>Inner</summary>\n\nneedle deep\n\n</details>";
+    let text =
+        format!("<details>\n<summary>Outer</summary>\n\nalpha\n\n{inner}\n\n</details>\n\n{filler}alpha shown\n");
+    let (mut shell, mut buffers) = open_text("shell-find-details", &text);
+    let count_elements = |shell: &Shell| shell.view(0).solver().elements().len();
+    let closed = count_elements(&shell);
+
+    search(&mut shell, &mut buffers, "needle");
+    read_unseen(&mut shell, &mut buffers);
+    assert_eq!(read_counter(&shell), "1/1");
+    search(&mut shell, &mut buffers, "alpha");
+    draw_until_quiet(&mut shell, &mut buffers);
+    assert_eq!(
+        (read_counter(&shell), read_active_text(&shell)),
+        ("2/2".to_owned(), "alpha shown")
+    );
+    search(&mut shell, &mut buffers, "needle");
+    draw_until_quiet(&mut shell, &mut buffers);
+    shell.apply_escape();
+    draw_until_quiet(&mut shell, &mut buffers);
+    assert_eq!(count_elements(&shell), closed);
+
+    search(&mut shell, &mut buffers, "needle");
+    read_unseen(&mut shell, &mut buffers);
+    step(&mut shell, &mut buffers, 1);
+    draw_until_quiet(&mut shell, &mut buffers);
+    assert_in_sight(&shell);
+    assert_eq!(
+        (read_counter(&shell), read_active_text(&shell)),
+        ("1/1".to_owned(), "needle deep")
+    );
+}
+
+// Catches a section missed when its header lies in a row with other buttons, when shown text lies before it, when it
+// closes another one or lies in a row of a long list, a header without a section pressed again by every reading, a press
+// that takes the place of a click of the person, and a header that stays closed and keeps the app rendering
+#[test]
+fn a_step_presses_a_header_once_whatever_the_app_does_with_it() {
+    let files = GuestFiles::write("find_sections", 1);
+    let mut shell = open_workspace_guest(&files, "sections");
+    let mut buffers = FrameBuffers::new();
+    draw_until_quiet(&mut shell, &mut buffers);
+
+    search(&mut shell, &mut buffers, "alpha");
+    read_unseen(&mut shell, &mut buffers);
+    assert_eq!(
+        (read_counter(&shell), read_line(&shell, "Presses ")),
+        ("1/1+".to_owned(), "Presses 0".to_owned())
+    );
+    let find = shell.view(0).solver().page_find().unwrap();
+    assert!(!find.closed_headers().is_empty() && !find.closed_headers().contains(&SECTIONS_LOCK));
+    step(&mut shell, &mut buffers, 1);
+    draw_until_quiet(&mut shell, &mut buffers);
+    assert_in_sight(&shell);
+    assert_eq!(read_active_text(&shell), "alpha under the row");
+    assert_eq!(read_line(&shell, "Presses "), "Presses 1");
+
+    search(&mut shell, &mut buffers, "beta");
+    for (counter, active) in [("1/2+", "beta one"), ("2/2+", "beta two")] {
+        read_unseen(&mut shell, &mut buffers);
+        step(&mut shell, &mut buffers, 1);
+        draw_until_quiet(&mut shell, &mut buffers);
+        assert_in_sight(&shell);
+        assert_eq!(read_active_text(&shell), active);
+        read_unseen(&mut shell, &mut buffers);
+        assert_eq!(read_counter(&shell), counter);
+    }
+    search(&mut shell, &mut buffers, "delta 2");
+    read_unseen(&mut shell, &mut buffers);
+    step(&mut shell, &mut buffers, 1);
+    draw_until_quiet(&mut shell, &mut buffers);
+    assert_in_sight(&shell);
+    assert_eq!(read_active_text(&shell), "delta 2");
+    assert_eq!(read_line(&shell, "Presses "), "Presses 4");
+
+    search(&mut shell, &mut buffers, "beta one");
+    read_unseen(&mut shell, &mut buffers);
+    step(&mut shell, &mut buffers, 1);
+    shell.view_mut(0).input.pending_click = Some(SECTIONS_LOCK);
+    for _ in 0..2 {
+        draw_until_quiet(&mut shell, &mut buffers);
+        assert_eq!(read_line(&shell, "Presses "), "Presses 5");
+        assert_eq!(shell.view(0).solver().active_match(), None);
+    }
+}
+
+fn click_and_draw(shell: &mut Shell, buffers: &mut FrameBuffers, id: u64) {
     click_view_element(shell, buffers, id);
     draw_until_quiet(shell, buffers);
 }
@@ -436,7 +530,7 @@ fn draw_until_quiet(shell: &mut Shell, buffers: &mut FrameBuffers) {
 }
 
 // The clock goes past the rest between two readings, so the one of the frame on screen starts at once
-fn read_rows(shell: &mut Shell, buffers: &mut FrameBuffers) {
+fn read_unseen(shell: &mut Shell, buffers: &mut FrameBuffers) {
     advance_shell_clock(shell, Duration::from_secs(3600));
     draw_until_quiet(shell, buffers);
 }

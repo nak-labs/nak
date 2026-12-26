@@ -1,4 +1,7 @@
-//! The reading of the rows that a long list left out of its frame, in test renders whose effects are undone.
+//! The reading of what an app left out of its frame, rows of long lists and closed sections, in test renders whose
+//! effects are undone.
+
+use std::mem;
 
 use nak_abi::frame::{FRAME_OUTPUT_ARENA_OVERFLOW, FrameContext, WatchEntry};
 
@@ -8,24 +11,27 @@ use crate::layout::{CapturedFrame, SqeList, UnseenText, build_row_request};
 use crate::sandbox::{KeptPages, MAX_FRAME_INSTRUCTIONS, NakInstance};
 use crate::theme::Theme;
 
-/// One reading runs at most twice the instructions of a frame, and one call an eighth of them. A call that faults counts
-/// its whole limit.
+/// One reading runs at most twice the instructions of a frame, and one call an eighth of them. A call that faults
+/// counts its whole limit.
 const READING_INSTRUCTIONS: u32 = 2 * MAX_FRAME_INSTRUCTIONS;
 const CALL_INSTRUCTIONS: u32 = READING_INSTRUCTIONS / 8;
 // The Host work of a call counts as instructions too, so calls that run almost none still end
 const HOST_INSTRUCTIONS: u32 = 100_000;
 const COPIED_BYTES_PER_INSTRUCTION: usize = 16;
+const ELEMENT_INSTRUCTIONS: u32 = 32;
 const FIRST_HEIGHT: u32 = 4000;
 const MAX_HEIGHT_GROWTH: u32 = 4;
 
-pub(super) struct ListReading {
-    pub lists: Vec<u64>,
-    pub watches: Vec<WatchEntry>,
-    pub route: String,
-    pub text: UnseenText,
+#[rustfmt::skip]
+pub(super) struct UnseenReading {
+    pub lists   : Vec<u64>,
+    pub headers : Vec<u64>,
+    pub watches : Vec<WatchEntry>,
+    pub route   : String,
+    pub text    : UnseenText,
 }
 
-impl ListReading {
+impl UnseenReading {
     pub fn run(&mut self, instance: &mut NakInstance, context: &FrameContext, app_theme: Option<&'static Theme>) {
         let Ok(kept) = instance.keep_pages() else {
             self.text.is_cut = true;
@@ -54,6 +60,10 @@ impl ListReading {
                 self.text.is_cut |= !is_whole;
             }
         }
+        if !self.headers.is_empty() {
+            let is_whole = read_sections(&mut calls, &self.watches, &self.headers, &mut self.text);
+            self.text.is_cut |= !is_whole;
+        }
     }
 }
 
@@ -72,8 +82,11 @@ struct TestCalls<'a> {
 }
 
 impl TestCalls<'_> {
-    fn run(&mut self, watches: &[WatchEntry]) -> bool {
-        let mut context = self.context;
+    fn run(&mut self, watches: &[WatchEntry], clicked_id: u64) -> bool {
+        let mut context = FrameContext {
+            clicked_id,
+            ..self.context
+        };
         write_input_region(
             None,
             watches,
@@ -100,11 +113,21 @@ impl TestCalls<'_> {
                 )
                 .is_ok()
             && self.frame.output_flags() & FRAME_OUTPUT_ARENA_OVERFLOW == 0;
-        if self.instance.return_pages(&self.kept).is_err() {
-            self.instructions_left = 0;
-            return false;
-        }
+        let walked = self.frame.elements().len() as u32 * ELEMENT_INSTRUCTIONS;
+        self.instructions_left = self.instructions_left.saturating_sub(walked);
         is_whole
+    }
+
+    fn undo(&mut self) -> bool {
+        let result = self.instance.return_pages(&self.kept);
+        if result.is_err() {
+            self.instructions_left = 0;
+        }
+        result.is_ok()
+    }
+
+    fn may_run(&self, text: &UnseenText) -> bool {
+        self.instructions_left >= CALL_INSTRUCTIONS && !text.is_full()
     }
 
     fn calculate_next_height(&self, height: u32) -> u32 {
@@ -122,10 +145,11 @@ fn read_list(calls: &mut TestCalls, watches: &mut [WatchEntry], at: usize, text:
     let mut max_height = u32::MAX;
     let mut anchor_id = 0;
     let mut scroll_y = 0;
-    while calls.instructions_left >= CALL_INSTRUCTIONS && !text.is_full() {
+    while calls.may_run(text) {
         watches[at] = build_row_request(&real, anchor_id, scroll_y, height, scale_permille);
         height = watches[at].height;
-        if !calls.run(watches) {
+        let is_whole = calls.run(watches, 0);
+        if !calls.undo() || !is_whole {
             if height <= real.height {
                 return false;
             }
@@ -147,4 +171,34 @@ fn read_list(calls: &mut TestCalls, watches: &mut [WatchEntry], at: usize, text:
             .clamp(real.height.min(max_height), max_height);
     }
     false
+}
+
+// Each header of the page is pressed on the state the person sees, and headers inside its section on the state after it
+fn read_sections(calls: &mut TestCalls, watches: &[WatchEntry], headers: &[u64], text: &mut UnseenText) -> bool {
+    let has_page = calls.may_run(text) && calls.run(watches, 0);
+    let page = mem::take(&mut calls.frame);
+    let mut is_whole = calls.undo() && has_page;
+    let mut last = CapturedFrame::default();
+    for &header in headers {
+        if !(has_page && calls.may_run(text)) {
+            return false;
+        }
+        let mut waiting = vec![(header, None)];
+        while let Some((header, parent)) = waiting.pop() {
+            // An app can give two headers one id
+            if text.has_header(header) {
+                continue;
+            }
+            if !(calls.may_run(text) && calls.run(watches, header)) {
+                is_whole = false;
+                break;
+            }
+            let before = if parent.is_some() { &last } else { &page };
+            let inside = text.read_section(before, &calls.frame, header, parent);
+            waiting.extend(inside.into_iter().rev());
+            mem::swap(&mut last, &mut calls.frame);
+        }
+        is_whole &= calls.undo();
+    }
+    is_whole
 }
