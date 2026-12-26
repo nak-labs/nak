@@ -14,7 +14,7 @@ const BOARD_VIRTUAL: u64 = id("virtual");
 const SECTIONS_LOCK: u64 = id("lock");
 const BOARD_MASONRY: u64 = id("masonry");
 const SECTIONS_BOX: u64 = id("box");
-const SECTIONS_WRAPPED: u64 = id("wrapped");
+const SECTIONS_FIRST: u64 = id("first");
 const FILLER: &str = "some words of a paragraph";
 
 // Catches a match over a bold run and a link that is missed, two blocks read as one word, a link that Enter does not
@@ -421,21 +421,23 @@ fn a_step_ends_when_the_list_changed_after_its_reading() {
     assert_eq!(read_counter(&shell).split_once('/').unwrap().1, "3");
 }
 
-// Catches a word of a closed section missing from the count, typing that opens a section or leaves a shown word for a
-// closed one, a step that opens only the outer one of two sections, and an Esc that leaves one open
+// Catches a word of a closed section missing from the count, a word after an inner section that comes before it, typing
+// or Esc that opens a closed section, typing that leaves a shown word for a closed one, and a step that opens only the
+// outer one of two sections
 #[test]
 fn a_step_opens_the_closed_details_around_a_word_and_typing_does_not() {
     let filler = format!("{FILLER}\n\n").repeat(60);
     let inner = "<details>\n<summary>Inner</summary>\n\nneedle deep\n\n</details>";
-    let text =
-        format!("<details>\n<summary>Outer</summary>\n\nalpha\n\n{inner}\n\n</details>\n\n{filler}alpha shown\n");
+    let text = format!(
+        "<details>\n<summary>Outer</summary>\n\nalpha\n\n{inner}\n\nneedle after\n\n</details>\n\n{filler}alpha shown\n"
+    );
     let (mut shell, mut buffers) = open_text("shell-find-details", &text);
     let count_elements = |shell: &Shell| shell.view(0).solver().elements().len();
     let closed = count_elements(&shell);
 
     search(&mut shell, &mut buffers, "needle");
     read_unseen(&mut shell, &mut buffers);
-    assert_eq!(read_counter(&shell), "1/1");
+    assert_eq!(read_counter(&shell), "1/2");
     search(&mut shell, &mut buffers, "alpha");
     draw_until_quiet(&mut shell, &mut buffers);
     assert_eq!(
@@ -455,13 +457,13 @@ fn a_step_opens_the_closed_details_around_a_word_and_typing_does_not() {
     assert_in_sight(&shell);
     assert_eq!(
         (read_counter(&shell), read_active_text(&shell)),
-        ("1/1".to_owned(), "needle deep")
+        ("1/2".to_owned(), "needle deep")
     );
 }
 
-// Catches a section missed when its header lies in a row with other buttons, when shown text lies before it, when it
-// closes another one or lies in a row of a long list, a header without a section pressed again by every reading, a press
-// that takes the place of a click of the person, and a header that stays closed and keeps the app rendering
+// Catches a section missed when it closes another one or lies in a row of a long list far outside the frame, shown text
+// after a header that counts twice, a press that an app misses since the row left its frame, a press that takes the place
+// of a click of the person, and a header that stays closed and keeps the app rendering
 #[test]
 fn a_step_presses_a_header_once_whatever_the_app_does_with_it() {
     let files = GuestFiles::write("find_sections", 1);
@@ -471,21 +473,10 @@ fn a_step_presses_a_header_once_whatever_the_app_does_with_it() {
 
     search(&mut shell, &mut buffers, "alpha");
     read_unseen(&mut shell, &mut buffers);
-    assert_eq!(
-        (read_counter(&shell), read_line(&shell, "Presses ")),
-        ("1/1+".to_owned(), "Presses 0".to_owned())
-    );
-    let find = shell.view(0).solver().page_find().unwrap();
-    assert!(!find.closed_headers().is_empty() && !find.closed_headers().contains(&SECTIONS_LOCK));
-    step(&mut shell, &mut buffers, 1);
-    draw_until_quiet(&mut shell, &mut buffers);
-    assert_in_sight(&shell);
-    assert_eq!(read_active_text(&shell), "alpha under the row");
-    assert_eq!(read_line(&shell, "Presses "), "Presses 1");
+    assert_eq!(read_counter(&shell), "1/1");
 
     search(&mut shell, &mut buffers, "beta");
-    for (counter, active) in [("1/2+", "beta one"), ("2/2+", "beta two")] {
-        read_unseen(&mut shell, &mut buffers);
+    for (counter, active) in [("1/2", "beta one before the row list"), ("2/2", "beta two")] {
         step(&mut shell, &mut buffers, 1);
         draw_until_quiet(&mut shell, &mut buffers);
         assert_in_sight(&shell);
@@ -493,13 +484,13 @@ fn a_step_presses_a_header_once_whatever_the_app_does_with_it() {
         read_unseen(&mut shell, &mut buffers);
         assert_eq!(read_counter(&shell), counter);
     }
-    search(&mut shell, &mut buffers, "delta 2");
-    read_unseen(&mut shell, &mut buffers);
+    search(&mut shell, &mut buffers, "delta 90");
+    assert_eq!(read_counter(&shell), "1/1");
     step(&mut shell, &mut buffers, 1);
     draw_until_quiet(&mut shell, &mut buffers);
     assert_in_sight(&shell);
-    assert_eq!(read_active_text(&shell), "delta 2");
-    assert_eq!(read_line(&shell, "Presses "), "Presses 4");
+    assert_eq!(read_active_text(&shell), "delta 90");
+    assert_eq!(read_line(&shell, "Presses "), "Presses 3");
 
     search(&mut shell, &mut buffers, "beta one");
     read_unseen(&mut shell, &mut buffers);
@@ -507,7 +498,7 @@ fn a_step_presses_a_header_once_whatever_the_app_does_with_it() {
     shell.view_mut(0).input.pending_click = Some(SECTIONS_LOCK);
     for _ in 0..2 {
         draw_until_quiet(&mut shell, &mut buffers);
-        assert_eq!(read_line(&shell, "Presses "), "Presses 5");
+        assert_eq!(read_line(&shell, "Presses "), "Presses 4");
         assert_eq!(shell.view(0).solver().active_match(), None);
     }
 }
@@ -533,7 +524,7 @@ fn the_marks_on_the_scrollbars_lie_at_the_matches() {
 
     let frame = buffers.draw_at(&mut shell, 1280, 300);
     let solver = shell.view(0).solver();
-    let header = find_view_element(shell.view(0), SECTIONS_WRAPPED);
+    let header = find_view_element(shell.view(0), SECTIONS_FIRST);
     let marks = read_marks(&shell, &buffers.primitives[..frame.primitive_count], 0);
     assert_eq!(marks.len(), 2, "{marks:?}");
     for (index, [top, bottom]) in iter::zip([header, list_box], marks) {

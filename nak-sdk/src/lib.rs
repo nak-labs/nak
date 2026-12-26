@@ -68,15 +68,16 @@
 use core::fmt;
 use core::mem::{self, MaybeUninit, offset_of};
 use core::ptr;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use nak_abi::element::{
     MAX_EXT_RECORD_WORDS, MAX_EXT_WORDS, TEXT_INPUT_HEADER_BYTES, UiElement, count_ext_record_words,
 };
 use nak_abi::frame::{
-    FRAME_ELEMENTS_OFFSET, FRAME_INPUT_RIGHT_CLICK, FRAME_INPUT_SUPPORTS_REQUEST_SEARCH, FRAME_INPUT_USER_PALETTE,
-    FRAME_OUTPUT_ARENA_OVERFLOW, FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_CAPTURE, FRAME_OUTPUT_REQUEST_REDRAW,
-    FRAME_OUTPUT_REQUEST_SEARCH, FRAME_OUTPUT_USER_PALETTE, RightClickInput, UserPaletteInput,
+    FRAME_ELEMENTS_OFFSET, FRAME_INPUT_READS_CLOSED_SECTIONS, FRAME_INPUT_RIGHT_CLICK,
+    FRAME_INPUT_SUPPORTS_REQUEST_SEARCH, FRAME_INPUT_USER_PALETTE, FRAME_OUTPUT_ARENA_OVERFLOW,
+    FRAME_OUTPUT_HOVER_WAKE, FRAME_OUTPUT_REQUEST_CAPTURE, FRAME_OUTPUT_REQUEST_REDRAW, FRAME_OUTPUT_REQUEST_SEARCH,
+    FRAME_OUTPUT_USER_PALETTE, RightClickInput, UserPaletteInput,
 };
 use nak_abi::queue::Sqe;
 use nak_abi::route::{split_query_params, split_route};
@@ -148,6 +149,7 @@ static FRAME_GEN: AtomicU32 = AtomicU32::new(0);
 static TEXT_SPLICE_OFFSET: AtomicU32 = AtomicU32::new(0);
 static EVENTS_OFFSET: AtomicU32 = AtomicU32::new(0);
 static EVENTS_COUNT: AtomicU32 = AtomicU32::new(0);
+static READS_CLOSED_SECTIONS: AtomicBool = AtomicBool::new(false);
 static EXT_INDEX: ExtIndex = ExtIndex::new();
 static mut USER_PALETTES: Option<&'static KeptPalette> = None;
 static mut FIRST_PALETTE_PLACES: MaybeUninit<[KeptPalette; FIRST_USER_PALETTES]> = MaybeUninit::uninit();
@@ -389,6 +391,10 @@ impl ElementSink for ArenaSink {
         // @SAFETY As in `find_changed_value`
         let events: &[InputEvent] = unsafe { read_input_slice(offset, count) };
         events.iter().any(is_search_press)
+    }
+
+    fn reads_closed_sections(&self) -> bool {
+        READS_CLOSED_SECTIONS.load(Ordering::Relaxed)
     }
 
     fn write_sqe(&mut self, sqe: Sqe) -> bool {
@@ -1102,6 +1108,8 @@ pub unsafe fn run_frame(context: *mut FrameContext, render: impl FnOnce(&Frame, 
     TEXT_SPLICE_OFFSET.store(if has_splice { usable_end } else { 0 }, Ordering::Relaxed);
     EVENTS_OFFSET.store(frame.0.events_offset, Ordering::Relaxed);
     EVENTS_COUNT.store(frame.0.events_count, Ordering::Relaxed);
+    let reads_closed_sections = frame.0.input_flags & FRAME_INPUT_READS_CLOSED_SECTIONS != 0;
+    READS_CLOSED_SECTIONS.store(reads_closed_sections, Ordering::Relaxed);
     let sink = ArenaSink {
         low: frame.0.frame_arena_offset + FRAME_ELEMENTS_OFFSET,
         high: usable_end,

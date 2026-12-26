@@ -1321,7 +1321,9 @@ impl<'p, S: ElementSink> Ui<'p, S> {
     }
 
     /// Emits a ghost header with a chevron and `label` that clicks `id`, and under it what `body` emits when
-    /// `expanded`, in one column, as `<details>` holds `<summary>` and its content.
+    /// `expanded`, in one column, like `<details>` with its `<summary>` and content. The find bar also runs `body` while
+    /// the section is closed, to search its text, so `body` cannot count on state created only at opening, and controls
+    /// inside different closed disclosures need distinct IDs.
     pub fn disclosure(&mut self, id: u64, label: impl TextSource, expanded: bool, body: impl FnOnce(&mut Self)) {
         let label = self.write_label(label);
         let chevron = if expanded {
@@ -1344,14 +1346,27 @@ impl<'p, S: ElementSink> Ui<'p, S> {
                 let text = Style::new().font_size(BUTTON_FONT_SIZE).text_color(text_color);
                 ui.emit_label(text, label);
             });
-            if expanded {
-                let content = Style::new()
-                    .expand_w()
-                    .pad_xy(DISCLOSURE_BODY_PADDING_X, DISCLOSURE_BODY_PADDING_Y)
-                    .gap(DISCLOSURE_BODY_GAP);
-                ui.container(content, body);
-            }
+            let content = Style::new()
+                .expand_w()
+                .pad_xy(DISCLOSURE_BODY_PADDING_X, DISCLOSURE_BODY_PADDING_Y)
+                .gap(DISCLOSURE_BODY_GAP);
+            ui.section_body(id, expanded, content, body);
         });
+    }
+
+    /// Emits the body of the section of `header_id` right after its header when `is_open`, with `id` 0 on `style`, or
+    /// with `header_id` when the Host reads closed sections and `header_id` is neither `0` nor `DISABLED_ID`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn section_body(&mut self, header_id: u64, is_open: bool, style: Style, body: impl FnOnce(&mut Self)) {
+        let style = if is_open {
+            style
+        } else if self.sink.reads_closed_sections() && !matches!(header_id, 0 | DISABLED_ID) {
+            style.id(header_id)
+        } else {
+            return;
+        };
+        self.container(style, body);
     }
 
     /// Emits `label` as a link that clicks `id`, underlined over `style`. A style without a text color takes
@@ -2480,6 +2495,11 @@ pub trait ElementSink: TextSink {
 
     /// Whether this frame's events include a `Ctrl+F` press.
     fn is_search_pressed(&self) -> bool {
+        false
+    }
+
+    /// Whether the Host reads this frame for its text alone, with `FRAME_INPUT_READS_CLOSED_SECTIONS`.
+    fn reads_closed_sections(&self) -> bool {
         false
     }
 

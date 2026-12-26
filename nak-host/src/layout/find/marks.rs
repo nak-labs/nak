@@ -109,23 +109,23 @@ impl LayoutSolver {
                 }
             });
         }
-        for entry in &find.order {
-            let FoundIn::Block(number) = entry.found else {
+        for matches in find.order.chunk_by(|a, b| a.found == b.found) {
+            let FoundIn::Part(number) = matches[0].found else {
                 continue;
             };
-            if let Some(section) = find.find_section(entry) {
-                if let Some(at) = find.section_headers[section] {
-                    let header = find.header_elements[at];
-                    places[header].push_mark(&mut bars, self.find_middle_y(header));
-                }
+            let Some(awaited) = find.find_awaited_around(number) else {
                 continue;
+            };
+            if let Some(header) = awaited.header {
+                let header = find.closed_headers[&header].element as usize;
+                places[header].push_mark(&mut bars, self.find_middle_y(header));
+            } else if let Some(row) = awaited.row {
+                let list = matches[0].place.element as usize;
+                let rect = self.node_rect(list);
+                let top = i64::from(self.frame.elements()[list].padding[0])
+                    + i64::from(to_device_px(row.top, self.frame.calculate_block_scale(list)));
+                places[list].push_mark(&mut bars, i64::from(rect.y) + top.min(rect.h.into()));
             }
-            let list = entry.place.element as usize;
-            let rect = self.node_rect(list);
-            let row_top = find.unseen.rows()[number as usize].top;
-            let top = i64::from(self.frame.elements()[list].padding[0])
-                + i64::from(to_device_px(row_top, self.frame.calculate_block_scale(list)));
-            places[list].push_mark(&mut bars, i64::from(rect.y) + top.min(rect.h.into()));
         }
         // From the inside out, since a mark can give one to the scrollbar around it
         for at in (0..bars.len()).rev() {

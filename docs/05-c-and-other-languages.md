@@ -28,6 +28,7 @@ To target NAK from another language, a port provides four pieces:
 | Environment flags | `frame.uses_dark_mode()`, `frame.uses_high_contrast()`, `frame.uses_reduced_motion()` | `frame->env_flags & NAK_ENV_DARK` (also `NAK_ENV_HIGH_CONTRAST`, `NAK_ENV_REDUCED_MOTION`) |
 | Theme for apps | `frame.user_palette()` | `NakUserPaletteInput` when `NAK_FRAME_INPUT_USER_PALETTE` is set (see [below](#theme-for-apps-in-c)) |
 | App search | `ui.request_search()` | `NAK_FRAME_OUTPUT_REQUEST_SEARCH` in `ui->output_flags` when `NAK_FRAME_INPUT_SUPPORTS_REQUEST_SEARCH` is set, reading `Ctrl+F` from `NAK_EVENT_KEY_DOWN` events |
+| Collapsible section | `ui.disclosure(ID, "More", app.is_open, \|ui\| { ... });` | A header with `NAK_ROLE_BUTTON`, `NAK_A11Y_TAKES_POINTER`, `NAK_A11Y_EXPANDABLE`, and a unique non-zero `id` other than `NAK_DISABLED_ID`, plus `NAK_A11Y_EXPANDED` only while really open, followed immediately by one body sibling with `id = 0` when open. When `NAK_FRAME_INPUT_READS_CLOSED_SECTIONS` is set, keep `NAK_A11Y_EXPANDED` clear on closed headers and write their bodies too with `id = header_id` (skipping `0` and `NAK_DISABLED_ID`). On `Enter`, the Host sends `clicked_id = header_id` |
 | Container nesting | `ui.container(style, \|ui\| { ... });` | `nak_ui_open(&ui, elem); ... nak_ui_close(&ui);` |
 | Static text (zero-copy) | `ui.text(style, "Hello")` | `nak_ui_text_static(&ui, elem, "Hello");` |
 | Dynamic / stack text | `ui.text(style, ("Clicks: ", n))` | `nak_ui_text_n(&ui, elem, buf, len);` (copies into Frame Arena) |

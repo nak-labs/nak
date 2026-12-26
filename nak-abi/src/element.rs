@@ -417,7 +417,7 @@ pub const A11Y_TOOLTIP_WHEN_CUT: u16 = 1 << 10;
 /// `A11Y_MODAL` take the pointer without this bit.
 pub const A11Y_TAKES_POINTER: u16 = 1 << 11;
 /// Marks a control that shows and hides another part of the page (`1 << 12`), open with `A11Y_EXPANDED` and closed
-/// without it.
+/// without it. See `crate::frame::FRAME_INPUT_READS_CLOSED_SECTIONS` for the body contract used by find in page.
 pub const A11Y_EXPANDABLE: u16 = 1 << 12;
 /// Marks the element as the target of a right press, of the `Menu` key and of `Shift+F10` on it or on an element inside
 /// it (`1 << 13`). The Host hands its `id` to the guest and opens its context menu. With an `id` of 0 the element keeps

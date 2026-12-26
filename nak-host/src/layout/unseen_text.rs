@@ -1,38 +1,205 @@
 //! The texts that a frame on screen leaves out, rows of long lists and closed sections, read from frames of the app that
 //! do not reach the screen.
 
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
-use std::iter;
 use std::ops::Range;
 
 use super::anchor::find_subtree_end;
-use super::{CapturedFrame, VirtualList, is_focusable};
+use super::{CapturedFrame, is_focusable};
 use crate::scale::{to_device_px, to_logical_size};
-use nak_abi::element::{A11Y_EXPANDABLE, A11Y_EXPANDED, DISABLED_ID, UiElement};
+use nak_abi::element::{A11Y_EXPANDABLE, A11Y_EXPANDED, DISABLED_ID, LAYOUT_HOST_VIRTUAL, UiElement};
 use nak_abi::frame::WatchEntry;
 
 const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
-const MAX_ROWS: usize = 500_000;
-pub(super) const MAX_READ_HEADERS: usize = 1000;
-// A header can lie in a row with other buttons, and the section after that row
-const MAX_HEADER_CLIMB: usize = 4;
-// Pass 0 refuses a watched list without an id
-pub(super) const NO_LIST: u64 = 0;
+const MAX_PARTS: usize = 500_000;
+// @SECURITY A walk from a text outward and the search for the end of a section go once over each section around it, so
+// the ones nested deeper are left out
+const MAX_NESTED_SECTIONS: usize = 32;
 
-/// The rows, then the sections, are the blocks of `text`, numbered from 0.
 #[rustfmt::skip]
 #[derive(Default)]
 pub struct UnseenText {
-    rows      : Vec<UnseenRow>,
-    sections  : Vec<UnseenSection>,
-    text      : String,
-    text_ends : Vec<usize>,
-    /// The number of the row of a list, or of the section of a header under `NO_LIST`.
-    numbers   : HashMap<(u64, u64), u32>,
-    /// The headers whose press did not bring text in this reading or an earlier one, such as a menu trigger.
-    pub quiet_headers : HashSet<u64>,
-    pub is_cut        : bool,
+    parts      : Vec<UnseenPart>,
+    /// The number of each row, by its list and its id.
+    // @PERF One map with `PartName` as its key took 1.4 ms more for 100,000 rows
+    rows       : HashMap<(u64, u64), u32>,
+    /// The number of each section, by the id of its header.
+    sections   : HashMap<u64, u32>,
+    text       : String,
+    blocks     : Vec<TextBlock>,
+    pub is_cut : bool,
+}
+
+impl UnseenText {
+    pub fn is_full(&self) -> bool {
+        self.text.len() > MAX_TEXT_BYTES || self.parts.len() > MAX_PARTS
+    }
+
+    /// `None` when `frame` lacks a row that was read before, or lacks a new row while the list goes on.
+    pub fn read_rows(
+        &mut self,
+        frame: &CapturedFrame,
+        list: u64,
+        content_height: u32,
+        is_first: bool,
+    ) -> Option<RowsRead> {
+        let elements = frame.elements();
+        let record = (frame.virtual_lists.iter()).find(|record| elements[record.index as usize].id == list)?;
+        let (rows, has_loose_text) = frame.collect_rows(record.index as usize);
+        let last_id = elements[rows.last()?.start].id;
+        let is_known = |row: &Range<usize>| self.rows.contains_key(&(list, elements[row.start].id));
+        if !is_first && !rows.iter().any(is_known) {
+            return None;
+        }
+        // An app can write its last rows whatever the call asks for, as a chat that stays at its end does
+        self.is_cut |= has_loose_text || (is_first && record.above_h > 0);
+        let old_count = self.parts.len();
+        let rows_height = u64::from(content_height.saturating_sub(record.above_h + record.below_h));
+        for lane in rows.chunk_by(|a, b| frame.find_lane(a.start) == frame.find_lane(b.start)) {
+            for (at, row) in lane.iter().enumerate() {
+                let id = elements[row.start].id;
+                let number = self.parts.len() as u32;
+                match self.rows.entry((list, id)) {
+                    Entry::Vacant(entry) => entry.insert(number),
+                    Entry::Occupied(known) => {
+                        self.is_cut |= *known.get() as usize >= old_count;
+                        continue;
+                    }
+                };
+                self.parts.push(UnseenPart::Row(UnseenRow {
+                    list,
+                    id,
+                    top: record.above_h + (rows_height * at as u64 / lane.len() as u64) as u32,
+                }));
+                self.read_texts(frame, row.clone(), Some(number));
+            }
+        }
+        (record.below_h == 0 || self.parts.len() > old_count).then_some(RowsRead {
+            last_id,
+            below_height: record.below_h,
+        })
+    }
+
+    /// Reads the closed sections of the page that no row had.
+    pub fn read_sections(&mut self, frame: &CapturedFrame) {
+        self.read_texts(frame, 0..frame.elements().len(), None);
+    }
+
+    pub(super) fn part(&self, number: u32) -> Option<&UnseenPart> {
+        self.parts.get(number as usize)
+    }
+
+    pub(super) fn find_number(&self, name: PartName) -> Option<u32> {
+        match name {
+            PartName::Row { list, id } => self.rows.get(&(list, id)).copied(),
+            PartName::Section { header } => self.sections.get(&header).copied(),
+        }
+    }
+
+    pub(super) fn has_same_texts(&self, other: &Self) -> bool {
+        self.blocks == other.blocks && self.text == other.text
+    }
+
+    /// Each text with the number of its part, in the order of the reading.
+    pub(super) fn texts(&self) -> impl Iterator<Item = (u32, &str)> {
+        let mut start = 0;
+        self.blocks.iter().map(move |block| {
+            let text = &self.text[start..block.end];
+            start = block.end;
+            (block.part, text)
+        })
+    }
+
+    // The texts of `elements` go to the part `row`, or are left out on the page itself, and those of each closed section
+    // go to a separate part
+    fn read_texts(&mut self, frame: &CapturedFrame, mut elements: Range<usize>, row: Option<u32>) {
+        let old_count = self.parts.len();
+        let mut part = row;
+        let mut around: Vec<TextSpan> = Vec::new();
+        loop {
+            let Some(header) = self.push_texts(frame, elements.clone(), part, true) else {
+                let Some(outer) = around.pop() else {
+                    break;
+                };
+                elements = elements.end..outer.end;
+                part = outer.part;
+                continue;
+            };
+            let section = frame.find_section(header);
+            self.push_texts(frame, header..section.start, part, false);
+            elements.start = section.end;
+            if section.is_empty() {
+                continue;
+            }
+            if around.len() == MAX_NESTED_SECTIONS {
+                self.is_cut = true;
+                continue;
+            }
+            let id = frame.elements()[header].id;
+            let number = self.parts.len() as u32;
+            let known = *self.sections.entry(id).or_insert(number);
+            if known != number {
+                // Two headers can have one id. The page has the sections of the rows read before it too
+                self.is_cut |= row.is_some() || known as usize >= old_count;
+                continue;
+            }
+            self.parts.push(UnseenPart::Section {
+                header: id,
+                around: part,
+            });
+            around.push(TextSpan {
+                end: elements.end,
+                part,
+            });
+            elements = section;
+            part = Some(number);
+        }
+    }
+
+    // Adds the texts of `elements` to `part`. The first closed header ends it and is returned when it `stops_at_header`
+    // @PERF The sections are followed outside this loop. A check of the section around it at each element made the reading
+    // of 100,000 rows 2 ms slower
+    fn push_texts(
+        &mut self,
+        frame: &CapturedFrame,
+        elements: Range<usize>,
+        part: Option<u32>,
+        stops_at_header: bool,
+    ) -> Option<usize> {
+        let mut header = None;
+        let mut previous = None;
+        for index in frame.searched_elements(elements, |_| part.is_some()) {
+            if stops_at_header && is_closed_header(&frame.elements()[index]) {
+                header = Some(index);
+                break;
+            }
+            let Some(part) = part else {
+                continue;
+            };
+            self.is_cut |= frame.leaves_rows_out(index);
+            let text = frame.element_text(index);
+            if text.is_empty() {
+                continue;
+            }
+            match previous {
+                None if self.blocks.last().is_none_or(|block| block.part != part) => {
+                    self.blocks.push(TextBlock { part, end: 0 });
+                }
+                Some(previous) if frame.shares_paragraph_flow(previous, index) => {}
+                // A query cannot have a line break, so a match does not go over it
+                _ => self.text.push('\n'),
+            }
+            previous = Some(index);
+            self.text.push_str(text);
+        }
+        if previous.is_some()
+            && let Some(block) = self.blocks.last_mut()
+        {
+            block.end = self.text.len();
+        }
+        header
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -43,277 +210,10 @@ pub struct UnseenRow {
     pub top: u32,
 }
 
-/// The `siblings` of the elements after the element `climb` levels above `header`. `parent` is the section around it in
-/// `UnseenText::sections`.
-pub(super) struct UnseenSection {
-    pub header: u64,
-    pub parent: Option<u32>,
-    climb: usize,
-    siblings: Range<usize>,
-}
-
-/// The first id of an element and of the elements inside it, or else their first text.
-#[derive(Copy, Clone, PartialEq, Eq)]
-struct SiblingName<'a> {
-    id: u64,
-    text: &'a str,
-}
-
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct RowsRead {
     pub last_id: u64,
     pub below_height: u32,
-}
-
-impl UnseenText {
-    pub fn new(mut quiet_headers: HashSet<u64>) -> Self {
-        if quiet_headers.len() > MAX_READ_HEADERS {
-            quiet_headers.clear();
-        }
-        Self {
-            quiet_headers,
-            ..Self::default()
-        }
-    }
-
-    pub(super) fn rows(&self) -> &[UnseenRow] {
-        &self.rows
-    }
-
-    pub(super) fn sections(&self) -> &[UnseenSection] {
-        &self.sections
-    }
-
-    /// The place of the block `number` in `sections`, `None` for a row.
-    pub(super) fn find_section_index(&self, number: usize) -> Option<usize> {
-        number.checked_sub(self.rows.len())
-    }
-
-    /// Whether a press of `header` was read, by this reading or, for a quiet one, by an earlier one.
-    pub fn has_header(&self, header: u64) -> bool {
-        self.quiet_headers.contains(&header) || self.numbers.contains_key(&(NO_LIST, header))
-    }
-
-    pub fn is_full(&self) -> bool {
-        self.text.len() > MAX_TEXT_BYTES || self.rows.len() > MAX_ROWS
-    }
-
-    /// `None` when `frame` lacks a row that was read before, or lacks a new row while the list goes on.
-    pub fn read_rows(&mut self, frame: &CapturedFrame, list: u64, content_height: u32) -> Option<RowsRead> {
-        let elements = frame.elements();
-        let record = (frame.virtual_lists.iter()).find(|record| elements[record.index as usize].id == list)?;
-        let (rows, has_loose_text) = frame.collect_rows(record.index as usize);
-        let last_id = elements[rows.last()?.start].id;
-        let is_first = self.rows.last().is_none_or(|row| row.list != list);
-        let is_known = |row: &Range<usize>| self.numbers.contains_key(&(list, elements[row.start].id));
-        if !is_first && !rows.iter().any(is_known) {
-            return None;
-        }
-        // An app can write its last rows whatever the call asks for, as a chat that stays at its end does
-        self.is_cut |= has_loose_text || (is_first && record.above_h > 0);
-        let old_count = self.rows.len();
-        let rows_height = u64::from(content_height.saturating_sub(record.above_h + record.below_h));
-        let has_same_parent =
-            |a: &Range<usize>, b: &Range<usize>| elements[a.start].parent_index == elements[b.start].parent_index;
-        for siblings in rows.chunk_by(has_same_parent) {
-            for (at, row) in siblings.iter().enumerate() {
-                let id = elements[row.start].id;
-                let number = match self.numbers.entry((list, id)) {
-                    Entry::Vacant(number) => number,
-                    Entry::Occupied(number) => {
-                        self.is_cut |= *number.get() as usize >= old_count;
-                        continue;
-                    }
-                };
-                number.insert(self.rows.len() as u32);
-                self.is_cut |= !self.push_text(frame, row.clone()).is_empty();
-                self.rows.push(UnseenRow {
-                    list,
-                    id,
-                    top: record.above_h + (rows_height * at as u64 / siblings.len() as u64) as u32,
-                });
-            }
-        }
-        (record.below_h == 0 || self.rows.len() > old_count).then_some(RowsRead {
-            last_id,
-            below_height: record.below_h,
-        })
-    }
-
-    /// Reads the section that a press of `header` added to `frame`, after every row, and returns the closed headers in
-    /// it, each with the place of this section. `before` is the frame that the press was made on.
-    pub fn read_section(
-        &mut self,
-        before: &CapturedFrame,
-        frame: &CapturedFrame,
-        header: u64,
-        parent: Option<u32>,
-    ) -> Vec<(u64, Option<u32>)> {
-        let find_header = |frame: &CapturedFrame, is_header: fn(&UiElement) -> bool| {
-            (frame.elements().iter()).position(|element| element.id == header && is_header(element))
-        };
-        let Some(closed) = find_header(before, is_closed_header) else {
-            self.is_cut = true;
-            return Vec::new();
-        };
-        let open = find_header(frame, is_open_header);
-        let find_siblings = |climb| {
-            let new = frame.name_siblings_after(open?, climb)?;
-            Some((
-                climb,
-                find_new_siblings(&before.name_siblings_after(closed, climb)?, &new),
-            ))
-        };
-        let (climb, siblings) = (0..MAX_HEADER_CLIMB)
-            .map_while(find_siblings)
-            .find(|(_, siblings)| !siblings.is_empty())
-            .unwrap_or_default();
-        let section = UnseenSection {
-            header,
-            parent,
-            climb,
-            siblings,
-        };
-        let elements = open.map_or(0..0, |open| frame.find_section(open, &section));
-        let text_start = self.text.len();
-        let mut inside = self.push_text(frame, elements.clone());
-        if self.text.len() == text_start {
-            self.text_ends.pop();
-            self.quiet_headers.insert(header);
-            return Vec::new();
-        }
-        self.is_cut |= inside.len() > MAX_READ_HEADERS
-            || (frame.virtual_lists.iter())
-                .any(|list| elements.contains(&(list.index as usize)) && list.leaves_rows_out());
-        self.numbers
-            .insert((NO_LIST, header), (self.text_ends.len() - 1) as u32);
-        self.sections.push(section);
-        inside.truncate(MAX_READ_HEADERS);
-        let place = Some(self.sections.len() as u32 - 1);
-        inside.into_iter().map(|id| (id, place)).collect()
-    }
-
-    pub(super) fn has_same_texts(&self, other: &Self) -> bool {
-        self.text_ends == other.text_ends && self.text == other.text
-    }
-
-    pub(super) fn find_number(&self, list: u64, id: u64) -> Option<u32> {
-        self.numbers.get(&(list, id)).copied()
-    }
-
-    pub(super) fn count_blocks(&self) -> usize {
-        self.text_ends.len()
-    }
-
-    pub(super) fn block_text(&self, number: usize) -> &str {
-        let start = number.checked_sub(1).map_or(0, |before| self.text_ends[before]);
-        &self.text[start..self.text_ends[number]]
-    }
-
-    fn push_text(&mut self, frame: &CapturedFrame, block: Range<usize>) -> Vec<u64> {
-        let mut headers = Vec::new();
-        let mut previous = None;
-        for index in frame.searched_elements(block, |_| true) {
-            let element = &frame.elements()[index];
-            if is_closed_header(element) {
-                headers.push(element.id);
-            }
-            let text = frame.element_text(index);
-            if text.is_empty() {
-                continue;
-            }
-            if previous.is_some_and(|previous| !frame.shares_paragraph_flow(previous, index)) {
-                // A query cannot have a line break, so a match does not go over it
-                self.text.push('\n');
-            }
-            previous = Some(index);
-            self.text.push_str(text);
-        }
-        self.text_ends.push(self.text.len());
-        headers
-    }
-}
-
-impl VirtualList {
-    pub(super) fn leaves_rows_out(&self) -> bool {
-        self.above_h > 0 || self.below_h > 0
-    }
-}
-
-impl CapturedFrame {
-    /// The elements of a section, or of what is left of it when the app wrote its header or the section elsewhere now.
-    pub(super) fn find_section(&self, header: usize, section: &UnseenSection) -> Range<usize> {
-        let elements = self.elements();
-        let Some(first) = self.find_ancestor(header, section.climb) else {
-            return 0..0;
-        };
-        let mut siblings = (self.siblings_after(first).skip(section.siblings.start)).take(section.siblings.len());
-        siblings.next().map_or(0..0, |start| {
-            start..find_subtree_end(elements, siblings.last().unwrap_or(start))
-        })
-    }
-
-    /// The elements of each row of the list at `list`, a row being the outermost element with an id inside it, and whether
-    /// the list has a text outside its rows.
-    pub(super) fn collect_rows(&self, list: usize) -> (Vec<Range<usize>>, bool) {
-        let elements = self.elements();
-        let end = find_subtree_end(elements, list);
-        let mut rows = Vec::new();
-        let mut has_loose_text = false;
-        let mut index = list + 1;
-        while index < end {
-            if matches!(elements[index].id, 0 | DISABLED_ID) {
-                has_loose_text |= !self.element_text(index).is_empty();
-                index += 1;
-                continue;
-            }
-            let row_end = find_subtree_end(elements, index);
-            rows.push(index..row_end);
-            index = row_end;
-        }
-        (rows, has_loose_text)
-    }
-
-    fn name_siblings_after(&self, index: usize, climb: usize) -> Option<Vec<SiblingName<'_>>> {
-        let elements = self.elements();
-        let find_name = |sibling| {
-            let inside = sibling..find_subtree_end(elements, sibling);
-            let mut ids = inside.clone().map(|at| elements[at].id);
-            let mut texts = inside.map(|at| self.element_text(at));
-            match ids.find(|&id| !matches!(id, 0 | DISABLED_ID)) {
-                Some(id) => SiblingName { id, text: "" },
-                None => SiblingName {
-                    id: 0,
-                    text: texts.find(|text| !text.is_empty()).unwrap_or(""),
-                },
-            }
-        };
-        let first = self.find_ancestor(index, climb)?;
-        Some(self.siblings_after(first).map(find_name).collect())
-    }
-
-    // `None` for the root, which does not have siblings
-    fn find_ancestor(&self, index: usize, climb: usize) -> Option<usize> {
-        let elements = self.elements();
-        iter::successors(Some(index), |&at| Some(elements[at].parent_index as usize))
-            .take_while(|&at| at != 0)
-            .nth(climb)
-    }
-
-    fn siblings_after(&self, index: usize) -> impl Iterator<Item = usize> {
-        let elements = self.elements();
-        let end = find_subtree_end(elements, elements[index].parent_index as usize);
-        let next = move |at: usize| Some(find_subtree_end(elements, at)).filter(|&at| at < end);
-        iter::successors(next(index), move |&at| next(at))
-    }
-}
-
-pub(super) fn is_open_header(element: &UiElement) -> bool {
-    element.a11y_flags & A11Y_EXPANDED != 0
-}
-
-pub(super) fn is_closed_header(element: &UiElement) -> bool {
-    element.a11y_flags & A11Y_EXPANDABLE != 0 && !is_open_header(element) && is_focusable(element)
 }
 
 /// An app picks its rows around `anchor_id`, or around `scroll_y` when it does not read the anchor.
@@ -335,18 +235,116 @@ pub fn build_row_request(
     }
 }
 
-// The names between the start both frames share and the first id both have, when the press added some there. That id
-// ends a section whose opening closes the section of another header
-fn find_new_siblings(before: &[SiblingName], now: &[SiblingName]) -> Range<usize> {
-    let start = iter::zip(before, now).take_while(|(a, b)| a == b).count();
-    let [before, now] = [&before[start..], &now[start..]];
-    let next = before.iter().position(|name| name.id != 0);
-    let [old_end, end] = next
-        .and_then(|at| Some([at, now.iter().position(|name| *name == before[at])?]))
-        .unwrap_or([before.len(), now.len()]);
-    if end <= old_end {
-        return 0..0;
+/// `around` is the number of the row or the section it lies in, `None` for a section on the page itself.
+#[derive(Copy, Clone)]
+pub(super) enum UnseenPart {
+    Row(UnseenRow),
+    Section { header: u64, around: Option<u32> },
+}
+
+impl UnseenPart {
+    pub fn name(&self) -> PartName {
+        match *self {
+            Self::Row(UnseenRow { list, id, .. }) => PartName::Row { list, id },
+            Self::Section { header, .. } => PartName::Section { header },
+        }
     }
-    let ends = iter::zip(before[..old_end].iter().rev(), now[..end].iter().rev());
-    start..start + end - ends.take_while(|(a, b)| a == b).count()
+}
+
+#[derive(Copy, Clone)]
+pub(super) enum PartName {
+    Row { list: u64, id: u64 },
+    Section { header: u64 },
+}
+
+/// A run of `UnseenText::text` that ends at `end`. A part has one block before a section inside it and one after it.
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct TextBlock {
+    part: u32,
+    end: usize,
+}
+
+/// The elements up to `end` that are left around a section, whose texts go to `part`.
+struct TextSpan {
+    end: usize,
+    part: Option<u32>,
+}
+
+impl CapturedFrame {
+    /// Whether `index` is a long list that wrote a part of its rows.
+    pub(super) fn leaves_rows_out(&self, index: usize) -> bool {
+        (self.elements()[index].layout_flags & LAYOUT_HOST_VIRTUAL) != 0
+            && self.find_virtual_list(index).is_some_and(|at| {
+                let list = &self.virtual_lists[at];
+                list.above_h > 0 || list.below_h > 0
+            })
+    }
+
+    /// The elements of each row of the list at `list`, a row being the outermost element with an id inside it, and whether
+    /// the list has a text outside its rows.
+    pub(super) fn collect_rows(&self, list: usize) -> (Vec<Range<usize>>, bool) {
+        let elements = self.elements();
+        let end = find_subtree_end(elements, list);
+        let mut rows = Vec::new();
+        let mut has_loose_text = false;
+        let mut index = list + 1;
+        while index < end {
+            if matches!(elements[index].id, 0 | DISABLED_ID) {
+                has_loose_text |= !self.element_text(index).is_empty();
+                index += 1;
+                continue;
+            }
+            let row = self.find_row_elements(index);
+            index = row.end;
+            rows.push(row);
+        }
+        (rows, has_loose_text)
+    }
+
+    /// The elements of the row that starts at `start`, with the section after it when the row is a header.
+    pub(super) fn find_row_elements(&self, start: usize) -> Range<usize> {
+        start..self.find_section(start).end
+    }
+
+    /// The elements of the section right after `header`, or an empty range.
+    pub(super) fn find_section(&self, header: usize) -> Range<usize> {
+        let elements = self.elements();
+        let start = find_subtree_end(elements, header);
+        if start < elements.len() && self.is_section_of(header, start) {
+            start..find_subtree_end(elements, start)
+        } else {
+            start..start
+        }
+    }
+
+    // The element whose height the row shares with the others in it. A header and its section have one more element around
+    // them, as `Ui::disclosure` writes them
+    fn find_lane(&self, row: usize) -> u32 {
+        let elements = self.elements();
+        let parent = elements[row].parent_index;
+        let around = &elements[parent as usize];
+        let is_header = elements[row].a11y_flags & A11Y_EXPANDABLE != 0;
+        if is_header && around.id == 0 && parent as usize + 1 == row {
+            around.parent_index
+        } else {
+            parent
+        }
+    }
+
+    // The section of a closed header has the id of the header, which only a test render writes. The one of an open header
+    // has no id, and the next row of a list has one
+    fn is_section_of(&self, header: usize, index: usize) -> bool {
+        let [header, section] = [header, index].map(|at| &self.elements()[at]);
+        let id = if is_open_header(header) { 0 } else { header.id };
+        let [is_header, is_next_header] = [header, section].map(|element| element.a11y_flags & A11Y_EXPANDABLE != 0);
+        is_header && !is_next_header && section.parent_index == header.parent_index && section.id == id
+    }
+}
+
+pub(super) fn is_open_header(element: &UiElement) -> bool {
+    element.a11y_flags & A11Y_EXPANDED != 0
+}
+
+pub(super) fn is_closed_header(element: &UiElement) -> bool {
+    element.a11y_flags & A11Y_EXPANDABLE != 0 && !is_open_header(element) && is_focusable(element)
 }

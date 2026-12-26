@@ -235,11 +235,11 @@ impl<'a, 'p> PageElements<'a, 'p> {
                     _ => ui.text(TEXT.wrap(), "Details"),
                 }
             });
-            if is_open {
-                let body = Style::new().expand_w().gap(BLOCK_GAP).pad_left(DETAILS_BODY_X);
-                let start = summary.map_or(at + 1, |summary| summary.next);
-                ui.container(body, |ui| self.show_blocks(ui, start..node.next, align));
-            }
+            let body = Style::new().expand_w().gap(BLOCK_GAP).pad_left(DETAILS_BODY_X);
+            let start = summary.map_or(at + 1, |summary| summary.next);
+            ui.section_body(node.id(), is_open, body, |ui| {
+                self.show_blocks(ui, start..node.next, align)
+            });
         });
     }
 

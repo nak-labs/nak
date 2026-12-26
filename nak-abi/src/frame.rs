@@ -66,6 +66,16 @@ pub const FRAME_INPUT_USER_PALETTE: u32 = 1 << 9;
 /// Set by the Host in `FrameContext::input_flags` on every frame when it reads `FRAME_OUTPUT_REQUEST_SEARCH` (`nak` 0.2
 /// leaves it clear).
 pub const FRAME_INPUT_SUPPORTS_REQUEST_SEARCH: u32 = 1 << 10;
+/// Set by the Host in `FrameContext::input_flags` on a background call read for its text alone, for the find bar (`nak`
+/// 0.2 leaves it clear). Guest memory goes back after each call and requests and output fields are discarded. While
+/// set, keep `A11Y_EXPANDED` clear on closed focusable headers with `A11Y_EXPANDABLE` and a unique `id` other than `0`
+/// and `DISABLED_ID`, and emit each closed body as the immediate next sibling element with `id` equal to the header
+/// `id` (skipping `0`, `DISABLED_ID`, and `A11Y_DISABLED` headers). Open bodies carry `id` 0. Nested sections follow
+/// the same rule up to 32 levels deep, and controls inside separate closed bodies keep distinct IDs so Pass 0 accepts
+/// the frame. Stepping to a match sends a normal frame with `clicked_id` set to the header `id`. If a scan overflows
+/// the Frame Arena, fails Pass 0, exhausts fuel, or traps, the Host restores memory and retries list scans without this
+/// flag. `Ui::disclosure` implements this rule.
+pub const FRAME_INPUT_READS_CLOSED_SECTIONS: u32 = 1 << 11;
 
 /// Set in `FrameContext::output_flags` when the guest exhausts `frame_arena_size` during `render()`.
 pub const FRAME_OUTPUT_ARENA_OVERFLOW: u32 = 1 << 0;
