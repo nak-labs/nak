@@ -76,6 +76,7 @@ pub struct App {
     is_stalled                : bool,
     is_gpu_stalled            : bool,
     pending_redraw_since      : Option<Instant>,
+    has_requested_redraw      : bool,
     held_redraw               : HeldRedraw,
     failure                   : Option<String>,
 
@@ -132,6 +133,7 @@ impl App {
             is_stalled: false,
             is_gpu_stalled: false,
             pending_redraw_since: None,
+            has_requested_redraw: false,
             held_redraw: HeldRedraw::default(),
             failure: None,
             title,
@@ -202,8 +204,15 @@ impl ApplicationHandler for App {
                     self.pending_redraw_since.get_or_insert(now);
                 } else {
                     self.pending_redraw_since = None;
+                    let is_requested = mem::take(&mut self.has_requested_redraw);
                     let size = self.window_size();
-                    if !self.update_minimized_property(now, false) && self.take_paint(size) {
+                    // @PERF Windows asks for a paint at every move that brings a part of the window on screen, and a
+                    // frame for each took 6.8 ms a move on the FIFO of an AMD GPU at 144 Hz, against 1.1 ms with a
+                    // frame per refresh. A paint that nak did not ask for waits for the next refresh in every mode
+                    if !self.update_minimized_property(now, false)
+                        && self.take_paint(size)
+                        && (is_requested || self.pacer.request_paced(now))
+                    {
                         self.draw(event_loop, FrameKind::Redraw);
                     }
                 }
@@ -503,7 +512,7 @@ impl App {
     fn render_frame(&mut self, event_loop: &ActiveEventLoop, kind: FrameKind) -> Result<(), String> {
         let frame_started = Instant::now();
         self.clear_size_move_hold();
-        let is_on_tick = self.pacer.take_frame_on_tick();
+        let is_on_tick = self.pacer.take_frame_on_tick() && self.is_pacing();
         self.resize_frame_size = None;
         self.shell.advance_autoscroll(frame_started);
         self.shell.advance_scroll_glides(frame_started);
@@ -574,6 +583,7 @@ impl App {
                 renderer.cycle_present_mode();
                 self.present_mode_is_automatic = PACES_REDRAW && renderer.is_mailbox_mode();
             }
+            self.has_requested_redraw = true;
             window.request_redraw();
         }
         if self.present_mode_is_automatic
@@ -997,6 +1007,7 @@ impl App {
     fn enqueue_window_redraw(&mut self) {
         self.resize_frame_size = None;
         if let Some(window) = &self.window {
+            self.has_requested_redraw = true;
             window.request_redraw();
             if !self.is_minimized && !self.is_stalled {
                 self.pending_redraw_since.get_or_insert_with(Instant::now);

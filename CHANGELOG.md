@@ -32,6 +32,7 @@
 
 - A theme draft in `about:themes` keeps its colors for `nak` when switching to **Palette for an app**, which now uses its own separate draft file
 - `nakd` keeps serving when stdout is closed, full, or failing to write
+- On Windows, dragging a window up from below the bottom edge of the screen no longer lags behind the pointer (most noticeable on GPUs without `MAILBOX`, such as integrated AMD graphics)
 
 ## v0.2.0 (2026-12-20)
 
