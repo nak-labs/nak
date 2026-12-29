@@ -1,22 +1,4 @@
 [[entry]]
-crate = "zune-jpeg"
-repo = "etemesi254/zune-image"
-refs = [549, 550, 506]
-text = "Public `buffers_all_coefficients` method and `i32` coefficient buffers, replacing the JPEG scan heuristic and updating the memory estimate."
-
-[[entry]]
-crate = "zune-jpeg"
-repo = "etemesi254/zune-image"
-refs = [559]
-text = "One table per DHT and DQT slot in a release, letting NAK drop the JPEG Huffman table count precheck."
-
-[[entry]]
-crate = "zune-jpeg"
-repo = "etemesi254/zune-image"
-refs = [560, 561]
-text = "Byte caps on ICC and Extended XMP metadata plus a single gain map segment, moving byte limits to `jpeg_set_max_metadata_size` and dropping the gain map cap."
-
-[[entry]]
 crate = "image-webp"
 repo = "image-rs/image-webp"
 refs = [211, 186, 205, 183, 197]
@@ -55,7 +37,7 @@ text = "Congestion window bound on `ACK_FREQUENCY` and default reordering thresh
 [[entry]]
 crate = "quinn-proto"
 repo = "quinn-rs/quinn"
-refs = [2543, 3058]
+refs = [2543, 3058, 3107]
 text = "Congestion window growth and faster pacing in slow start, bringing QUIC replies over the internet closer to TCP times."
 
 [[entry]]
@@ -67,7 +49,7 @@ text = "Automatic retry of failed Linux GSO batches (or partial counts from `try
 [[entry]]
 crate = "quinn-udp"
 repo = "quinn-rs/quinn"
-refs = [3041, 3046, 2929]
+refs = [3041, 3046, 3112, 2929]
 text = "Larger Unix control buffer so Linux GRO receives keep ECN marks, plus safe handling of truncated control messages, fixed by bumping `quinn-udp`."
 
 [[entry]]
