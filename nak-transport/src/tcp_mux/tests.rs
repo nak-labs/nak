@@ -600,7 +600,7 @@ fn an_upload_held_back_for_a_cancelled_opening_resumes_with_its_credit() {
 fn a_frame_past_the_rules_of_the_mux_fails_the_connection() {
     let now = Instant::now();
     let open = build_frame_bytes(1, MUX_KIND_HEADERS, REQUEST.len() as u32, &REQUEST);
-    let rows: [(&str, Vec<u8>); 14] = [
+    let rows: [(&str, Vec<u8>); 16] = [
         (
             "a stream credit past 16 MiB and one byte",
             [
@@ -628,7 +628,12 @@ fn a_frame_past_the_rules_of_the_mux_fails_the_connection() {
             "a PING on a stream",
             [open.clone(), build_frame_bytes(1, MUX_KIND_PING, 0, &[])].concat(),
         ),
-        ("an unknown kind", build_frame_bytes(1, 8, 0, &[])),
+        ("the first unknown kind", build_frame_bytes(1, 8, 0, &[])),
+        ("the last unknown kind", build_frame_bytes(0, 11, 0, &[])),
+        (
+            "an optional frame past 65536 bytes",
+            build_frame_bytes(0, MUX_KIND_OPTIONAL, MUX_MAX_OPTIONAL_PAYLOAD + 1, &[]),
+        ),
         (
             "a RESET on stream 0",
             build_frame_bytes(0, MUX_KIND_RESET, ERR_CANCELLED, &[]),
@@ -742,6 +747,37 @@ fn a_frame_past_the_rules_of_the_mux_fails_the_connection() {
             matches!(client.feed_bytes(&bytes, now), Err(MuxError::Protocol(_))),
             "{name}"
         );
+    }
+}
+
+// Catches an optional frame that takes credit, opens or fails a stream, gives an event, or shifts the frame behind it,
+// on the stream ids of no stream, an open one, a closed one and one that was not opened
+#[test]
+fn an_optional_frame_between_the_frames_of_a_request_leaves_the_streams_and_the_credit_as_they_were() {
+    let now = Instant::now();
+    let request = [
+        build_frame_bytes(2, MUX_KIND_HEADERS, REQUEST.len() as u32, &REQUEST),
+        build_frame_bytes(2, MUX_KIND_DATA, 3, &[7; 3]),
+        build_frame_bytes(2, MUX_KIND_FIN, 0, &[]),
+    ];
+    let mut plain = build_server_with_closed_stream(now);
+    let expected = plain.feed_bytes(&request.concat(), now).unwrap();
+    for kind in MUX_KIND_OPTIONAL..=0xF {
+        for (stream_id, len) in [(0, 0), (1, 1), (2, 5), (9, MUX_MAX_OPTIONAL_PAYLOAD)] {
+            let optional = build_frame_bytes(stream_id, kind, len, &vec![0xFF; len as usize]);
+            let bytes = request.iter().flat_map(|frame| [&optional[..], frame].concat());
+            let bytes: Vec<u8> = bytes.collect();
+            let mut server = build_server_with_closed_stream(now);
+            let mut events = Vec::new();
+            for part in bytes.chunks(16 << 10) {
+                events.extend(server.feed_bytes(part, now).unwrap());
+            }
+            assert_eq!(events, expected, "kind {kind} on stream {stream_id}");
+            assert_eq!(server.conn_credit.recv, plain.conn_credit.recv);
+            assert_eq!(server.streams[&2].recv_window, plain.streams[&2].recv_window);
+            assert_eq!((server.streams.len(), server.max_seen_id), (1, 2));
+            assert!(!server.has_pending_write());
+        }
     }
 }
 

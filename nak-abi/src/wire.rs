@@ -117,6 +117,9 @@ pub const ERR_VIEW_CLOSED: u32 = 5;
 pub const ERR_PROTOCOL: u32 = 6;
 /// Stream reset code (`7`) when the server resets a reply or a stream while requests wait for memory.
 pub const ERR_BUSY: u32 = 7;
+/// Stream reset code (`8`) when a request names an operation or sets a flag that the server does not know. The
+/// connection stays open.
+pub const ERR_UNSUPPORTED: u32 = 8;
 /// First stream reset code (`0x100`) of the range `0x100..=0x1FF` with which a server refuses a request of another wire
 /// version. The code is this base plus the wire version of the server, the same on QUIC and the TCP mux, and the
 /// connection stays open.
@@ -180,6 +183,11 @@ pub const MUX_KIND_HEADERS: u8 = 5;
 pub const MUX_KIND_PING: u8 = 6;
 /// TCP mux frame kind (`7`) acknowledging a `MUX_KIND_PING` (`stream_id == 0`).
 pub const MUX_KIND_PONG: u8 = 7;
+/// First of the TCP mux frame kinds `12..=15`, reserved for optional frames (`field` holds payload length). A receiver
+/// that does not know the kind skips the payload and ignores `stream_id`.
+pub const MUX_KIND_OPTIONAL: u8 = 12;
+/// Maximum payload length in bytes of one optional frame (64 KiB).
+pub const MUX_MAX_OPTIONAL_PAYLOAD: u32 = 65_536;
 /// Maximum payload length in bytes of one `MUX_KIND_DATA` frame (64 KiB).
 pub const MUX_MAX_DATA_PAYLOAD: u32 = 65_536;
 /// Maximum concurrent open or half-closed streams on one TCP connection.
@@ -334,12 +342,12 @@ impl Flight1ResponseHeader {
 }
 
 /// Eight-byte TCP mux frame header. `kind_and_len` packs a 4-bit frame kind above a 28-bit field
-/// (payload length for `DATA`/`HEADERS`, error code for `RESET`/`STOP`, or byte delta for `CREDIT`).
-/// Only `DATA` and `HEADERS` carry a payload.
+/// (payload length for `DATA`, `HEADERS` and the optional kinds, error code for `RESET`/`STOP`, or byte delta for
+/// `CREDIT`). The other kinds do not carry a payload.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub struct MuxFrameHeader {
-    /// Stream identifier (`0` for connection-level frames, odd client or even server IDs otherwise).
+    /// Stream identifier (`0` for connection-level frames, otherwise a client-opened stream counted up from `1`).
     pub stream_id: u32,
     /// Packed 4-bit `MUX_KIND_*` in bits `28..32` and 28-bit payload length, credit, or code in bits `0..28`.
     pub kind_and_len: u32,

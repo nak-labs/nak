@@ -529,6 +529,7 @@ pub fn build_delegation_with_chain(
         server_pubkey,
         sans,
         key_chain,
+        extra_extensions: &[],
     };
     let mut tbs = [0; MAX_DELEGATION_TBS_BYTES];
     let tbs_len = encode_delegation_tbs(&params, &mut tbs)?;

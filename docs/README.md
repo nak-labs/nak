@@ -63,6 +63,7 @@ When the first link in `SUMMARY.md` is `/`, the home page comes from the backend
 ## Reference
 
 - [`nak://` URI Scheme Specification](uri-scheme.md): syntax, normalization, `?nak-key=`, and security rules.
+- [`nak/1` Protocol Specification](nak-1-protocol.md): transports, server authentication, TCP framing, messages, and error codes.
 - [`nakd` Server & Upstream Protocol](../nakd/README.md): embedded `Router`, `--upstream` / `--static`, and wire byte tables.
 - [Runnable Examples](../guests/README.md): visual gallery, `.nak` sizes, and build cheatsheet for `guests/`.
 

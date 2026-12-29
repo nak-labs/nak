@@ -60,6 +60,7 @@ pub fn check_delegation(data: &[u8]) {
         server_pubkey: parsed.server_pubkey,
         sans: parsed.sans(),
         key_chain: parsed.key_chain,
+        extra_extensions: parsed.extra_extensions,
     };
     let mut tbs = [0; MAX_DELEGATION_TBS_BYTES];
     let tbs_len = encode_delegation_tbs(&params, &mut tbs).expect("a parsed delegation encodes");

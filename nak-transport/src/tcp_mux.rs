@@ -9,9 +9,10 @@ use bytes::Bytes;
 
 use nak_abi::wire::{
     ERR_BUSY, MAX_REQUEST_HEADERS_BYTES, MAX_RESPONSE_HEADERS_BYTES, MUX_INITIAL_REQ_CONN_CREDIT,
-    MUX_INITIAL_REQ_STREAM_CREDIT, MUX_KIND_CREDIT, MUX_KIND_DATA, MUX_KIND_FIN, MUX_KIND_HEADERS, MUX_KIND_PING,
-    MUX_KIND_PONG, MUX_KIND_RESET, MUX_KIND_STOP, MUX_MAX_DATA_PAYLOAD, MUX_MAX_FIELD, MUX_MAX_REQ_STREAM_CREDIT,
-    MUX_MAX_RESP_STREAM_CREDIT, MUX_MAX_STREAMS, MUX_WRITE_SLICE_BYTES, MuxFrameHeader,
+    MUX_INITIAL_REQ_STREAM_CREDIT, MUX_KIND_CREDIT, MUX_KIND_DATA, MUX_KIND_FIN, MUX_KIND_HEADERS, MUX_KIND_OPTIONAL,
+    MUX_KIND_PING, MUX_KIND_PONG, MUX_KIND_RESET, MUX_KIND_STOP, MUX_MAX_DATA_PAYLOAD, MUX_MAX_FIELD,
+    MUX_MAX_OPTIONAL_PAYLOAD, MUX_MAX_REQ_STREAM_CREDIT, MUX_MAX_RESP_STREAM_CREDIT, MUX_MAX_STREAMS,
+    MUX_WRITE_SLICE_BYTES, MuxFrameHeader,
 };
 
 use crate::{IDLE_TIMEOUT, KEEP_ALIVE_INTERVAL};
@@ -547,6 +548,8 @@ impl TcpMux {
             MuxRole::Server => MAX_REQUEST_HEADERS_BYTES,
         };
         match header.kind() {
+            MUX_KIND_OPTIONAL.. if field <= MUX_MAX_OPTIONAL_PAYLOAD => Ok(field as usize),
+            MUX_KIND_OPTIONAL.. => Err(MuxError::Protocol("an optional frame past its largest payload")),
             MUX_KIND_PING | MUX_KIND_PONG if !is_stream_zero => Err(MuxError::Protocol("PING or PONG off stream 0")),
             MUX_KIND_PING | MUX_KIND_PONG | MUX_KIND_FIN if field != 0 => {
                 Err(MuxError::Protocol("a FIN, PING or PONG with a value"))
@@ -577,7 +580,7 @@ impl TcpMux {
         let field = header.field();
         match header.kind() {
             MUX_KIND_PING => self.pending_pong = true,
-            MUX_KIND_PONG => {}
+            MUX_KIND_PONG | MUX_KIND_OPTIONAL.. => {}
             MUX_KIND_CREDIT if stream_id == 0 => {
                 self.conn_credit.send = self
                     .conn_credit

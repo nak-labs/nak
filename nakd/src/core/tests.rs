@@ -254,13 +254,13 @@ fn a_one_file_answers_its_index_and_its_assets_under_the_case_of_their_names_as_
 #[test]
 fn a_violation_of_the_framing_or_the_header_rules_closes_the_connection() {
     let list = build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0);
-    let mut unknown_op = list.clone();
-    unknown_op[offset_of!(RequestHeader, wire_op)] = 9;
+    let mut op_zero = list.clone();
+    op_zero[offset_of!(RequestHeader, wire_op)] = 0;
     let mut early_action = build_request(WIRE_OP_ACTION, b"", b"/pay", b"", 0);
     let flags = offset_of!(RequestHeader, flags);
     early_action[flags..flags + 2].copy_from_slice(&REQ_FLAG_0RTT.to_le_bytes());
-    let rows: [(&str, Vec<u8>, &[Transport]); 8] = [
-        ("an unknown op", unknown_op, &[Transport::Quic, Transport::Tcp]),
+    let rows: [(&str, Vec<u8>, &[Transport]); 9] = [
+        ("the op 0", op_zero, &[Transport::Quic, Transport::Tcp]),
         (
             "a slug with an upper case byte",
             build_request(WIRE_OP_FETCH_SYM, b"Hello", b"", b"", 0),
@@ -289,6 +289,11 @@ fn a_violation_of_the_framing_or_the_header_rules_closes_the_connection() {
         (
             "the early data flag over TCP",
             build_open(b"/", REQ_FLAG_0RTT),
+            &[Transport::Tcp],
+        ),
+        (
+            "the early data flag over TCP beside an unknown flag",
+            build_open(b"/", REQ_FLAG_0RTT | 0x8000),
             &[Transport::Tcp],
         ),
         (
@@ -438,12 +443,12 @@ fn an_idle_tcp_peer_with_unread_response_bytes_goes_at_its_idle_expiry() {
 fn a_tcp_peer_closed_on_a_violation_waits_on_its_last_records_without_a_timer() {
     let mut harness = Harness::new();
     let mut client = harness.connect_tcp();
-    let mut unknown_op = build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0);
-    unknown_op[offset_of!(RequestHeader, wire_op)] = 9;
+    let mut op_zero = build_request(WIRE_OP_LIST_APPS, b"", b"", b"", 0);
+    op_zero[offset_of!(RequestHeader, wire_op)] = 0;
     client
         .link
         .mux_mut()
-        .open_stream(unknown_op, MUX_FILE_INITIAL_CREDIT, true)
+        .open_stream(op_zero, MUX_FILE_INITIAL_CREDIT, true)
         .unwrap();
     harness.push_tcp(&mut client);
     assert!(harness.core.mux_peer(client.id).link.is_closing());
@@ -471,7 +476,7 @@ fn a_tcp_client_that_breaks_the_mux_or_the_tls_records_reads_its_alert_in_the_fl
         let broken = if breaks_record {
             broken_record.clone()
         } else {
-            tls.writer().write_all(&[0xFF; 8]).unwrap();
+            tls.writer().write_all(&[0, 0, 0, 0, 0, 0, 0, 0x80]).unwrap();
             Vec::new()
         };
         let (to_client, state) = exchange_tls(&mut harness, id, &mut tls, &broken);

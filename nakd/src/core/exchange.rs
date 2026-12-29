@@ -15,13 +15,13 @@ use quinn_proto::VarInt;
 
 use nak_abi::route::{RouteParts, split_route, strip_slug};
 use nak_abi::wire::{
-    CONTENT_BYTES, CONTENT_UTF8, ERR_CANCELLED, ERR_WIRE_VERSION_BASE, FLIGHT1_CATALOG_FOLLOWS,
+    CONTENT_BYTES, CONTENT_UTF8, ERR_CANCELLED, ERR_UNSUPPORTED, ERR_WIRE_VERSION_BASE, FLIGHT1_CATALOG_FOLLOWS,
     FLIGHT1_HAS_ROUTE_PAYLOAD, FLIGHT1_NAK_FOLLOWS, FLIGHT1_NAK_UP_TO_DATE, FLIGHT1_NOT_FOUND, Flight1RequestHeader,
     Flight1ResponseHeader, MAX_REQUEST_HEADERS_BYTES, MAX_ROUTE_BYTES, MAX_SQE_META_PAIRS, MAX_UPSTREAM_META_BYTES,
     MAX_UPSTREAM_META_PAIRS, MUX_INITIAL_REQ_STREAM_CREDIT, NAK1_WIRE_VERSION, OUTCOME_GATEWAY_ERROR, OUTCOME_OK,
     REQ_FLAG_0RTT, RequestHeader, ResponseHeader, TRANSPORT_ERR_BUSY, TRANSPORT_ERR_INVALID_ARG,
     TRANSPORT_ERR_NOT_FOUND, TRANSPORT_ERR_REQUEST_TOO_LARGE, TRANSPORT_ERR_TIMEOUT, WIRE_OP_ACTION, WIRE_OP_FETCH_SYM,
-    WIRE_OP_LIST_APPS, WIRE_OP_OPEN_APP, WIRE_OP_QUERY, is_valid_slug, validate_flight1_request_header,
+    WIRE_OP_LIST_APPS, WIRE_OP_OPEN_APP, WIRE_OP_QUERY, WIRE_OP_STREAM, is_valid_slug, validate_flight1_request_header,
     validate_meta_bytes, validate_request_header, validate_upstream_request_header,
 };
 use nak_pack::asset_index::ASSET_INDEX_ROUTE;
@@ -29,7 +29,7 @@ use nak_pack::asset_index::ASSET_INDEX_ROUTE;
 use crate::catalog::{Catalog, Route};
 use crate::limits::pace::{PaceMark, PaceVerdict, judge_pace};
 use crate::limits::{
-    BODY_TIMEOUT, BusyReason, GatePass, HEADER_TIMEOUT, IpCounters, LineTicket, MemoryGuard, PeerGuard,
+    BODY_TIMEOUT, BusyReason, GatePass, HEADER_TIMEOUT, IpCounters, LineTicket, MemoryGuard, PeerGuard, RefusalReason,
     RequestWindowSlot, SharedLimits,
 };
 use crate::request_log::{RequestLog, RequestRecord, SendEnd};
@@ -1026,12 +1026,12 @@ impl WireResponse {
 #[derive(Debug)]
 pub(super) struct Violation;
 
-/// A failure of the bytes of a request. A `Violation` closes the connection with `ERR_PROTOCOL`, and a request of
-/// another wire version resets its stream with the code of `calculate_wire_version_reset` and leaves the connection open.
+/// A failure of the bytes of a request. A `Violation` closes the connection with `ERR_PROTOCOL`, and a refused request
+/// resets its stream with the code of `calculate_refusal_reset` and leaves the connection open.
 #[derive(Debug)]
 pub(super) enum FeedError {
     Violation,
-    WireVersion,
+    Refused(RefusalReason),
 }
 
 impl From<Violation> for FeedError {
@@ -1040,8 +1040,11 @@ impl From<Violation> for FeedError {
     }
 }
 
-pub(super) fn calculate_wire_version_reset() -> u32 {
-    ERR_WIRE_VERSION_BASE + u32::from(server_wire_version())
+pub(super) fn calculate_refusal_reset(reason: RefusalReason) -> u32 {
+    match reason {
+        RefusalReason::WireVersion => ERR_WIRE_VERSION_BASE + u32::from(server_wire_version()),
+        RefusalReason::Unsupported => ERR_UNSUPPORTED,
+    }
 }
 
 pub(super) fn find_header_deadline<K>(exchanges: &ExchangeMap<K>) -> Option<Instant> {
@@ -1297,17 +1300,31 @@ fn parse_request(bytes: &[u8], is_early: bool, origin: Origin) -> Result<Option<
         return Ok(None);
     };
     if wire_version != server_wire_version() {
-        return Err(FeedError::WireVersion);
+        return Err(FeedError::Refused(RefusalReason::WireVersion));
     }
     let Some(&op) = bytes.get(1) else {
         return Ok(None);
     };
+    // @INVARIANT A newer client can lay out the bytes after an unknown operation or flag in another way, so the parse
+    // reads the operation and then the flags, and stops at the first one it does not know
+    match op {
+        0 => return Err(FeedError::Violation),
+        WIRE_OP_OPEN_APP..=WIRE_OP_STREAM => {}
+        _ => return Err(FeedError::Refused(RefusalReason::Unsupported)),
+    }
+    let Some(&[_, _, flags_low, flags_high]) = bytes.first_chunk::<4>() else {
+        return Ok(None);
+    };
+    let flags = u16::from_le_bytes([flags_low, flags_high]);
+    validate_early_flag(flags, is_early, origin)?;
+    if flags & !REQ_FLAG_0RTT != 0 {
+        return Err(FeedError::Refused(RefusalReason::Unsupported));
+    }
     if op == WIRE_OP_OPEN_APP {
         let Some(head) = bytes.first_chunk::<FLIGHT1_REQUEST_BYTES>() else {
             return Ok(None);
         };
         let header = Flight1RequestHeader::from_le_bytes(head);
-        validate_early_flag(header.flags, is_early, origin)?;
         validate_flight1_request_header(&header).map_err(|_| Violation)?;
         let head_len = FLIGHT1_REQUEST_BYTES + usize::from(header.path_len);
         let Some(path) = bytes.get(FLIGHT1_REQUEST_BYTES..head_len) else {
@@ -1327,7 +1344,6 @@ fn parse_request(bytes: &[u8], is_early: bool, origin: Origin) -> Result<Option<
         return Ok(None);
     };
     let header = RequestHeader::from_le_bytes(head);
-    validate_early_flag(header.flags, is_early, origin)?;
     validate_request_header(&header).map_err(|_| Violation)?;
     let slug_len = usize::from(header.slug_len);
     let path_len = usize::from(header.path_len);

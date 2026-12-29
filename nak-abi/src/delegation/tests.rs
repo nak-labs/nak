@@ -44,6 +44,7 @@ fn a_delegation_reads_back_every_field_and_matches_an_independent_encoding() {
                 server_pubkey: SERVER,
                 sans: &SANS[..san_count],
                 key_chain: None,
+                extra_extensions: &[],
             };
             let cert = build_cert(&params);
             let parsed = parse_delegation_cert(&cert).unwrap();
@@ -58,6 +59,7 @@ fn a_delegation_reads_back_every_field_and_matches_an_independent_encoding() {
             assert!(texts.iter().all(|text| contains(&cert, text)));
         }
     }
+
     let longest =
         "a".repeat(MAX_DNS_LABEL_BYTES) + "." + &"b".repeat(63) + "." + &"c".repeat(63) + "." + &"d".repeat(61);
     let longest = [DelegationSan::Dns(&longest); MAX_DELEGATION_SANS];
@@ -67,40 +69,73 @@ fn a_delegation_reads_back_every_field_and_matches_an_independent_encoding() {
         link[..32].fill(key);
     }
     longest_chain[MAX_KEY_CHAIN_BYTES - ROTATION_LINK_BYTES..][..32].copy_from_slice(&PUBLISHER);
-    let cert = build_cert(&DelegationParams {
-        serial: u64::MAX,
-        sans: &longest,
-        key_chain: Some(&longest_chain),
+    let extensions = [
+        build_extension(&[0x2A, 0x03], &[]),
+        build_extension(&[0x2A, 0x03, 0x04], &[7; 1024]),
+        build_extension(&[0x55, 0x1D, 0x13], &[TAG_SEQUENCE, 0x00]),
+    ]
+    .concat();
+    for (key_chain, extra_extensions) in [
+        (Some(longest_chain.as_slice()), &[][..]),
+        (Some(&longest_chain), &extensions),
+        (None, &extensions),
+    ] {
+        let cert = build_cert(&DelegationParams {
+            serial: u64::MAX,
+            sans: &longest,
+            key_chain,
+            extra_extensions,
+            ..build_params()
+        });
+        assert!(cert.len() <= MAX_DELEGATION_CERT_BYTES);
+        let parsed = parse_delegation_cert(&cert).unwrap();
+        assert_eq!(parsed.sans(), &longest);
+        assert_eq!(
+            (parsed.key_chain, parsed.extra_extensions),
+            (key_chain, extra_extensions)
+        );
+    }
+    let too_long = DelegationParams {
+        extra_extensions: &build_extension(&[0x2A, 0x03], &[0; MAX_DELEGATION_TBS_BYTES]),
         ..build_params()
-    });
-    assert!(cert.len() <= MAX_DELEGATION_CERT_BYTES);
-    let parsed = parse_delegation_cert(&cert).unwrap();
-    assert_eq!(parsed.sans(), &longest);
-    assert_eq!(parsed.key_chain, Some(longest_chain.as_slice()));
+    };
+    let refused = encode_delegation_tbs(&too_long, &mut [0; MAX_DELEGATION_TBS_BYTES]);
+    assert!(matches!(refused, Err(DelegationError::TooLong(_))), "{refused:?}");
 }
 
 #[test]
 fn a_delegation_with_any_other_encoding_is_refused() {
     let params = build_params();
     let cert = build_cert(&params);
-    for bit in 0..cert.len() * 8 {
-        let mut flipped = cert.clone();
-        flipped[bit / 8] ^= 1 << (bit % 8);
-        if let Ok(parsed) = parse_delegation_cert(&flipped) {
-            let read = DelegationParams {
-                serial: parsed.serial,
-                not_before: parsed.not_before,
-                not_after: parsed.not_after,
-                publisher_pubkey: parsed.publisher_pubkey,
-                server_pubkey: parsed.server_pubkey,
-                sans: parsed.sans(),
-                key_chain: parsed.key_chain,
-            };
-            let mut tbs = [0; MAX_DELEGATION_TBS_BYTES];
-            let tbs_len = encode_delegation_tbs(&read, &mut tbs).unwrap();
-            let mut encoded = [0; MAX_DELEGATION_CERT_BYTES];
-            let len = encode_delegation_cert(&tbs[..tbs_len], &parsed.publisher_sig, &mut encoded).unwrap();
-            assert_eq!(&encoded[..len], flipped.as_slice(), "bit {bit}");
+    let extended = build_cert(&DelegationParams {
+        extra_extensions: &[
+            build_extension(&[0x2A, 0x03], &[1]),
+            build_extension(&[0x55, 0x1D, 0x13], &[2]),
+        ]
+        .concat(),
+        ..params
+    });
+    for cert in [&cert, &extended] {
+        for bit in 0..cert.len() * 8 {
+            let mut flipped = cert.clone();
+            flipped[bit / 8] ^= 1 << (bit % 8);
+            if let Ok(parsed) = parse_delegation_cert(&flipped) {
+                let read = DelegationParams {
+                    serial: parsed.serial,
+                    not_before: parsed.not_before,
+                    not_after: parsed.not_after,
+                    publisher_pubkey: parsed.publisher_pubkey,
+                    server_pubkey: parsed.server_pubkey,
+                    sans: parsed.sans(),
+                    key_chain: parsed.key_chain,
+                    extra_extensions: parsed.extra_extensions,
+                };
+                let mut tbs = [0; MAX_DELEGATION_TBS_BYTES];
+                let tbs_len = encode_delegation_tbs(&read, &mut tbs).unwrap();
+                let mut encoded = [0; MAX_DELEGATION_CERT_BYTES];
+                let len = encode_delegation_cert(&tbs[..tbs_len], &parsed.publisher_sig, &mut encoded).unwrap();
+                assert_eq!(&encoded[..len], flipped.as_slice(), "bit {bit}");
+            }
         }
     }
 
@@ -138,12 +173,7 @@ fn a_delegation_with_any_other_encoding_is_refused() {
     let parts = || TbsParts::from_params(&params);
     let san = |names: &[Vec<u8>]| build_san_extension(names);
     let dns = |name: &[u8]| build_der(TAG_DNS_NAME, name);
-    let basic_constraints = build_der(0x06, &[0x55, 0x1D, 0x13]);
-    let unknown = build_der(
-        TAG_SEQUENCE,
-        &[basic_constraints, build_der(TAG_OCTET_STRING, &[TAG_SEQUENCE, 0x00])].concat(),
-    );
-    let rows: [(&str, TbsParts, DelegationError); 16] = [
+    let rows: [(&str, TbsParts, DelegationError); 15] = [
         (
             "serial 0",
             TbsParts {
@@ -246,14 +276,6 @@ fn a_delegation_with_any_other_encoding_is_refused() {
             DelegationError::Malformed,
         ),
         (
-            "an extension after the authorityKeyIdentifier",
-            TbsParts {
-                extensions: vec![san(&[dns(b"a.example")]), build_aki_extension(), unknown],
-                ..parts()
-            },
-            DelegationError::Malformed,
-        ),
-        (
             "a subjectAltName without names",
             TbsParts {
                 extensions: vec![san(&[]), build_aki_extension()],
@@ -286,6 +308,52 @@ fn a_delegation_with_any_other_encoding_is_refused() {
         let mut der = [0; MAX_DELEGATION_CERT_BYTES];
         let len = encode_delegation_cert(&tbs, &SIGNATURE, &mut der).unwrap();
         assert_eq!(parse_delegation_cert(&der[..len]).err(), Some(expected), "{name}");
+    }
+
+    let first = build_extension(&[0x2A, 0x03], &[1]);
+    let second = build_extension(&[0x55, 0x1D, 0x13], &[2]);
+    let oid = build_der(TAG_OID, &[0x2A, 0x03]);
+    let value = build_der(TAG_OCTET_STRING, &[1]);
+    let build_critical = |byte| build_der(TAG_SEQUENCE, &[&oid[..], &[0x01, 0x01, byte], &value].concat());
+    let chain = [&[1; 32][..], &PUBLISHER, &[0; 64]].concat();
+    let key_chain = build_extension(&KEY_CHAIN_OID[2..], &chain);
+    for (name, extensions) in [
+        ("a critical extension", vec![build_critical(0xFF)]),
+        ("an encoded FALSE", vec![build_critical(0x00)]),
+        ("the same extension twice", vec![first.clone(), first.clone()]),
+        ("a higher OID first", vec![second, first.clone()]),
+        (
+            "a second subjectAltName",
+            vec![build_extension(&[0x55, 0x1D, 0x11], &[1])],
+        ),
+        (
+            "a second authorityKeyIdentifier",
+            vec![build_extension(&[0x55, 0x1D, 0x23], &[1])],
+        ),
+        ("a key chain after another extension", vec![first, key_chain.clone()]),
+        ("a second key chain", vec![key_chain.clone(), key_chain]),
+        ("an empty OID", vec![build_extension(&[], &[1])]),
+        ("an OID cut inside a number", vec![build_extension(&[0x2A, 0x83], &[1])]),
+        (
+            "an OID with a padded number",
+            vec![build_extension(&[0x2A, 0x80, 0x03], &[1])],
+        ),
+        ("an extension without a value", vec![build_der(TAG_SEQUENCE, &oid)]),
+        (
+            "a field after the value",
+            vec![build_der(TAG_SEQUENCE, &[&oid[..], &value, &value].concat())],
+        ),
+        (
+            "an extension of another tag",
+            vec![build_der(TAG_OCTET_STRING, &[&oid[..], &value].concat())],
+        ),
+    ] {
+        let mut parts = parts();
+        parts.extensions.extend(extensions);
+        let mut der = [0; MAX_DELEGATION_CERT_BYTES];
+        let len = encode_delegation_cert(&build_tbs_by_hand(&parts), &SIGNATURE, &mut der).unwrap();
+        let refused = parse_delegation_cert(&der[..len]).err();
+        assert_eq!(refused, Some(DelegationError::Malformed), "{name}");
     }
 }
 
@@ -361,6 +429,7 @@ fn build_params() -> DelegationParams<'static> {
         server_pubkey: SERVER,
         sans: &SANS[..3],
         key_chain: None,
+        extra_extensions: &[],
     }
 }
 
@@ -419,6 +488,11 @@ fn build_aki_extension() -> Vec<u8> {
         build_der(0x06, &[0x55, 0x1D, 0x23]),
         build_der(TAG_OCTET_STRING, &key_identifier),
     ];
+    build_der(TAG_SEQUENCE, &fields.concat())
+}
+
+fn build_extension(oid: &[u8], value: &[u8]) -> Vec<u8> {
+    let fields = [build_der(TAG_OID, oid), build_der(TAG_OCTET_STRING, value)];
     build_der(TAG_SEQUENCE, &fields.concat())
 }
 

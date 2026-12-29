@@ -215,4 +215,4 @@ After an application loads, the client gives it the locale, the UTC offset, and 
 - RFC 8446, The Transport Layer Security (TLS) Protocol Version 1.3
 - RFC 8615, Well-Known Uniform Resource Identifiers (URIs)
 - RFC 9000, QUIC, A UDP-Based Multiplexed and Secure Transport
-- [`nak-abi/src/wire.rs`](../nak-abi/src/wire.rs), the messages of the `nak/1` protocol
+- [The `nak/1` Protocol](nak-1-protocol.md)

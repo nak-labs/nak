@@ -43,6 +43,7 @@ pub(crate) const MIN_IP_MEMORY: usize = MAX_SQE_SEND_BYTES_PER_FRAME as usize + 
 const MAX_EXPIRY_POLL_SECS: u64 = 365 * SECS_PER_DAY;
 const MAX_FAILURES_PER_KIND: usize = 8;
 const REJECTION_COUNT: usize = 8;
+const REFUSAL_COUNT: usize = 2;
 /// Addresses that one I/O thread counts between two summaries.
 const MAX_REJECTED_IPS: usize = 1024;
 const MAX_NAMED_IPS: usize = 3;
@@ -143,6 +144,25 @@ impl BusyReason {
             Self::Body => "body",
             Self::StreamShare => "stream_share",
             Self::RequestWindow => "request_window",
+        }
+    }
+}
+
+/// Why a request is reset on an open connection before its head is read.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum RefusalReason {
+    WireVersion = 0,
+    Unsupported = 1,
+}
+
+impl RefusalReason {
+    const ALL: [Self; REFUSAL_COUNT] = [Self::WireVersion, Self::Unsupported];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::WireVersion => "wire_version",
+            Self::Unsupported => "unsupported",
         }
     }
 }
@@ -400,7 +420,7 @@ pub(crate) struct SharedLimits {
     busy                   : [AtomicU64; BUSY_COUNT],
     reset_replies          : AtomicU64,
     reset_bodies           : AtomicU64,
-    wire_version_refusals  : AtomicU64,
+    refusals               : [AtomicU64; REFUSAL_COUNT],
     skipped_request_lines  : AtomicU64,
     gate_timeouts          : [AtomicU64; GATE_TIMEOUT_COUNT],
     queued                 : PerGate<AtomicU64>,
@@ -490,7 +510,7 @@ impl SharedLimits {
             busy: std::array::from_fn(|_| AtomicU64::new(0)),
             reset_replies: AtomicU64::new(0),
             reset_bodies: AtomicU64::new(0),
-            wire_version_refusals: AtomicU64::new(0),
+            refusals: std::array::from_fn(|_| AtomicU64::new(0)),
             skipped_request_lines: AtomicU64::new(0),
             gate_timeouts: Default::default(),
             queued: PerGate::from_fn(|_| AtomicU64::new(0)),
@@ -1080,8 +1100,9 @@ impl SharedLimits {
         self.arm_summary(now);
     }
 
-    pub(crate) fn record_wire_version_refusal(&self, now: Instant) {
-        self.wire_version_refusals.fetch_add(1, Ordering::SeqCst);
+    pub(crate) fn record_refusal(&self, reason: RefusalReason, now: Instant) {
+        #[expect(clippy::indexing_slicing, reason = "refusals holds one counter per RefusalReason")]
+        self.refusals[reason as usize].fetch_add(1, Ordering::SeqCst);
         self.arm_summary(now);
     }
 
@@ -1351,7 +1372,7 @@ impl SharedLimits {
         lines.extend(self.take_accept_pause_summary(&window));
         lines.extend(mem::take(&mut *ignore_poison(self.failures.lock())).format_lines(&window));
         lines.extend(self.take_busy_summary(&window));
-        lines.extend(self.take_wire_version_summary(&window));
+        lines.extend(self.take_refusal_summary(&window));
         lines.extend(self.take_pace_reset_summary(&window));
         lines.extend(self.take_gate_timeout_summary(&window));
         lines.extend(self.take_queued_summary(&window));
@@ -1446,9 +1467,10 @@ impl SharedLimits {
         format_reason_line("warning: returned Busy for", "request", window, &labels, &counts)
     }
 
-    fn take_wire_version_summary(&self, window: &str) -> Option<String> {
-        let count = self.wire_version_refusals.swap(0, Ordering::SeqCst);
-        format_reason_line("refused", "request", window, &["wire_version"], &[count])
+    fn take_refusal_summary(&self, window: &str) -> Option<String> {
+        let counts = (self.refusals.each_ref()).map(|counter| counter.swap(0, Ordering::SeqCst));
+        let labels = RefusalReason::ALL.map(RefusalReason::label);
+        format_reason_line("refused", "request", window, &labels, &counts)
     }
 
     fn take_skipped_request_summary(&self, window: &str) -> Option<String> {
@@ -2120,8 +2142,8 @@ impl PeerGuard {
         self.shared.record_busy(reason, now);
     }
 
-    pub(crate) fn record_wire_version_refusal(&self, now: Instant) {
-        self.shared.record_wire_version_refusal(now);
+    pub(crate) fn record_refusal(&self, reason: RefusalReason, now: Instant) {
+        self.shared.record_refusal(reason, now);
     }
 
     // @SECURITY Attach per-IP memory and open-file counters as soon as a single-use 0-RTT session ticket opens an early

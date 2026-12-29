@@ -16,6 +16,8 @@
 - **Static file warnings in `nakd`** when a served file or folder lacks permission, fails to open or read, or shrinks while being served
 - **On-demand status line in `nakd`** via `s` and Enter in a terminal or `SIGUSR1` on Linux and macOS, reporting uptime, apps, connections, memory, worker/file/upstream slots, waiting gates, and total requests and bytes sent
 - **Top client addresses in `nakd` connection rejection summaries**, attributing proven peers (and IPv6 `/56` prefixes) responsible for at least one eighth of rejections
+- **Specification of the `nak/1` protocol** in [docs/nak-1-protocol.md](docs/nak-1-protocol.md) for independent clients and servers
+- **Room for additions in `nak/1`**, where a client ignores an unknown non-critical extension of a server certificate, `nakd` resets a request with an unknown operation or flag and keeps the connection, and both skip optional TCP frames (`v0.1.0` and `v0.2.0` refuse all three)
 - **Per-request logging in `nakd`** via `--log-requests` or `ServeOptions::log_requests` (off by default), recording client address, transport, app, query-stripped path, result, bytes, and phase timings up to 200 lines per second
 
 ### Changed

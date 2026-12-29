@@ -52,7 +52,7 @@ use crate::upstream::{BodyProgress, PAST_BODY_TEXT, UpstreamAddress, Upstreams};
 
 use exchange::{
     BodyFlow, Exchange, ExchangeMap, FeedError, IdHasher, Origin, PaceJudge, Violation, WireResponse,
-    answer_gate_timeouts, calculate_counted_bytes, calculate_wire_version_reset, can_park_body, find_body_deadline,
+    answer_gate_timeouts, calculate_counted_bytes, calculate_refusal_reset, can_park_body, find_body_deadline,
     find_header_deadline, find_next_deadline, find_send_deadline, remove_if_done,
 };
 pub(crate) use gates::{Ask, Gate, PerGate};
@@ -2845,12 +2845,12 @@ impl QuicPeer {
         let _ = chunks.finalize();
         match outcome {
             Ok(()) => {}
-            Err(FeedError::WireVersion) => {
+            Err(FeedError::Refused(reason)) => {
                 let _ = self.connection.recv_stream(id).stop(VarInt::from_u32(ERR_BODY_IGNORED));
-                let code = VarInt::from_u32(calculate_wire_version_reset());
+                let code = VarInt::from_u32(calculate_refusal_reset(reason));
                 (self.reset_in_flight).reset(&mut self.connection, id, code, 0);
                 self.exchanges.remove(&id);
-                self.guard.record_wire_version_refusal(now);
+                self.guard.record_refusal(reason, now);
                 return Ok(());
             }
             Err(FeedError::Violation) => return Err(Violation),
@@ -3672,11 +3672,11 @@ impl MuxPeer {
         );
         let taken = match fed {
             Ok(taken) => taken,
-            Err(FeedError::WireVersion) => {
+            Err(FeedError::Refused(reason)) => {
                 mux.stop_recv(stream_id, ERR_BODY_IGNORED);
-                mux.reset_send(stream_id, calculate_wire_version_reset());
+                mux.reset_send(stream_id, calculate_refusal_reset(reason));
                 self.exchanges.remove(&stream_id);
-                self.guard.record_wire_version_refusal(now);
+                self.guard.record_refusal(reason, now);
                 return Ok(());
             }
             Err(FeedError::Violation) => return Err(Violation),

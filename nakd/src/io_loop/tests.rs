@@ -3,7 +3,9 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::mpsc;
 
 use bytes::{Bytes, BytesMut};
-use quinn_proto::{Connection, ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointConfig, Event, StreamId};
+use quinn_proto::{
+    Connection, ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointConfig, Event, ReadError, StreamId,
+};
 use rustls::ClientConnection;
 use rustls_pki_types::ServerName;
 
@@ -1112,18 +1114,34 @@ impl RealClient {
         self.link.write_tls(&mut self.scratch, &mut self.socket).unwrap();
     }
 
-    fn read_reply(&mut self, stream: u32, len: usize) -> Vec<u8> {
+    fn read_reset(&mut self, stream: u32) -> u32 {
+        loop {
+            for event in self.read_events() {
+                match event {
+                    MuxEvent::Reset { stream_id, code } if stream_id == stream => return code,
+                    MuxEvent::Fin { stream_id } if stream_id == stream => panic!("the server answered the stream"),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn read_events(&mut self) -> Vec<MuxEvent> {
         let mut rx_buf = [0u8; 32 * 1024];
+        if self.link.mux().has_pending_write() || self.link.has_unsent() {
+            self.link.write_tls(&mut self.scratch, &mut self.socket).unwrap();
+        }
+        let len = self.socket.read(&mut rx_buf).unwrap();
+        assert!(len > 0);
+        let mut events = Vec::new();
+        self.link.feed_tls(&rx_buf[..len], Instant::now(), &mut events).unwrap();
+        events
+    }
+
+    fn read_reply(&mut self, stream: u32, len: usize) -> Vec<u8> {
         let mut received = Vec::new();
         while received.len() < len {
-            if self.link.mux().has_pending_write() || self.link.has_unsent() {
-                self.link.write_tls(&mut self.scratch, &mut self.socket).unwrap();
-            }
-            let len = self.socket.read(&mut rx_buf).unwrap();
-            assert!(len > 0);
-            let mut events = Vec::new();
-            self.link.feed_tls(&rx_buf[..len], Instant::now(), &mut events).unwrap();
-            for event in events {
+            for event in self.read_events() {
                 match event {
                     MuxEvent::Headers { stream_id, payload } if stream_id == stream => {
                         received.extend_from_slice(&payload);
@@ -1155,6 +1173,7 @@ struct RealQuicClient {
     connection : Connection,
     stream     : Option<StreamId>,
     reply      : Vec<u8>,
+    reset_code : Option<u64>,
     is_done    : bool,
 }
 
@@ -1173,8 +1192,32 @@ impl RealQuicClient {
             connection,
             stream: None,
             reply: Vec::new(),
+            reset_code: None,
             is_done: false,
         }
+    }
+
+    /// Sends `request` on a new stream of the connection, and returns the reply or the code of the reset.
+    fn ask(&mut self, request: &[u8]) -> Result<Vec<u8>, u64> {
+        self.is_done = false;
+        if self.stream.is_some() {
+            self.open_stream(request);
+        }
+        let bound = Instant::now() + WAIT_BOUND;
+        while !self.is_done {
+            assert!(Instant::now() < bound, "the server did not end the stream");
+            self.step(request);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let reply = std::mem::take(&mut self.reply);
+        self.reset_code.take().map_or(Ok(reply), Err)
+    }
+
+    fn open_stream(&mut self, request: &[u8]) {
+        let stream = self.connection.streams().open(Dir::Bi).unwrap();
+        self.connection.send_stream(stream).write(request).unwrap();
+        self.connection.send_stream(stream).finish().unwrap();
+        self.stream = Some(stream);
     }
 
     fn wait_for_datagram(&self) {
@@ -1201,12 +1244,7 @@ impl RealQuicClient {
         }
         while let Some(event) = self.connection.poll() {
             match event {
-                Event::Connected => {
-                    let stream = self.connection.streams().open(Dir::Bi).unwrap();
-                    self.connection.send_stream(stream).write(request).unwrap();
-                    self.connection.send_stream(stream).finish().unwrap();
-                    self.stream = Some(stream);
-                }
+                Event::Connected => self.open_stream(request),
                 Event::ConnectionLost { reason } => panic!("the connection was lost: {reason}"),
                 _ => {}
             }
@@ -1222,7 +1260,12 @@ impl RealQuicClient {
                         self.is_done = true;
                         break;
                     }
-                    Err(_) => break,
+                    Err(ReadError::Reset(code)) => {
+                        self.reset_code = Some(code.into_inner());
+                        self.is_done = true;
+                        break;
+                    }
+                    Err(ReadError::Blocked) => break,
                 }
             }
             let _ = chunks.finalize();

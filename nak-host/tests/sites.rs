@@ -1,5 +1,5 @@
-//! End-to-end test packing pages with `nak-pack` and opening them in `nak` from disk and through `nakd` with a loopback
-//! backend.
+//! End-to-end tests packing pages with `nak-pack` and opening them in `nak` from disk and through `nakd`, with a loopback
+//! backend and with a certificate of a newer publisher.
 #![allow(
     clippy::unwrap_used,
     reason = "a panic of a helper of the test fails the test with its message"
@@ -10,6 +10,12 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
+use ed25519_dalek::{Signer, SigningKey};
+
+use nak_abi::delegation::{
+    DelegationParams, DelegationSan, MAX_DELEGATION_CERT_BYTES, MAX_DELEGATION_TBS_BYTES, NO_EXPIRATION_SECS,
+    encode_delegation_cert, encode_delegation_tbs,
+};
 use nakd::{BackendOptions, Reply, Request, Router, Server};
 
 use screenshot::{PUBLISHER_SEED, TestFolder};
@@ -19,6 +25,9 @@ mod screenshot;
 
 const PICTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../guests/showcase/assets/photo-6.webp");
 const TARGET: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/site-e2e");
+const SERVER_SEED: [u8; 32] = [9; 32];
+/// An extension of the OID 1.2.3.4 with the value `later`.
+const UNKNOWN_EXTENSION: [u8; 14] = *b"\x30\x0C\x06\x03\x2A\x03\x04\x04\x05later";
 
 struct Nakd {
     child: Child,
@@ -28,11 +37,11 @@ struct Nakd {
 }
 
 impl Nakd {
-    fn start(folder: &Path, upstream: u16) -> Self {
+    fn start(folder: &Path, args: &[&str]) -> Self {
         let mut child = Command::new(find_binary("nakd"))
             .current_dir(folder)
-            .args(["site.nak", "--key", "publisher.key", "--port", "0"])
-            .args(["--upstream", &format!("127.0.0.1:{upstream}")])
+            .args(["site.nak", "--port", "0"])
+            .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
@@ -102,15 +111,7 @@ the home ![a picture](<../my picture.webp>)
     fs::copy(PICTURE, pages.join("my picture.webp")).unwrap();
     fs::write(folder.path.join("publisher.key"), PUBLISHER_SEED).unwrap();
 
-    // One build for each, since a build of both picks other features of their crates and `nak-pack` builds again
-    for package in ["nak-pack", "nakd"] {
-        let build = Command::new(env!("CARGO"))
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .args(["build", "--offline", "-p", package, "--target-dir", TARGET])
-            .env("CARGO_PROFILE_DEV_DEBUG", "0")
-            .status();
-        assert!(build.unwrap().success(), "the build of {package} failed");
-    }
+    build_binaries();
     let pack = |flags: &[&str]| {
         let output = Command::new(find_binary("nak-pack"))
             .current_dir(&folder.path)
@@ -139,7 +140,9 @@ the home ![a picture](<../my picture.webp>)
         Ok(Reply::text(format!("# Posts\n\npage **{page}**")))
     });
     let backend = Server::start_backend(&BackendOptions::new("127.0.0.1:0"), router).unwrap();
-    let nakd = Nakd::start(&folder.path, backend.port());
+    let upstream = format!("127.0.0.1:{}", backend.port());
+    let args = ["--key", "publisher.key", "--upstream", &upstream];
+    let nakd = Nakd::start(&folder.path, &args);
     let draw = |route: &str| folder.draw(&format!("{}{route}", nakd.origin));
 
     let Some(disk) = folder.draw("site.nak") else {
@@ -176,13 +179,74 @@ the home ![a picture](<../my picture.webp>)
     fs::write(pages.join("guide/home.md"), "the second home").unwrap();
     pack(&["--app-version", "2"]);
     drop(nakd);
-    let nakd = Nakd::start(&folder.path, backend.port());
+    let nakd = Nakd::start(&folder.path, &args);
     let page = folder
         .draw(&format!("{}/?{}", nakd.origin, nakd.key))
         .unwrap()
         .unwrap()
         .text;
     assert!(page.contains("the second home"), "{page}");
+}
+
+// Catches a nak that refuses the certificate of a newer publisher for an extension it does not know, and a nakd that
+// does not start with it
+#[test]
+fn an_app_opens_from_a_server_whose_certificate_has_an_unknown_extension() {
+    let folder = TestFolder::create("unknown-extension");
+    build_binaries();
+    fs::create_dir(folder.path.join("pages")).unwrap();
+    fs::write(folder.path.join("pages/index.md"), "the page of the server").unwrap();
+    fs::write(folder.path.join("publisher.key"), PUBLISHER_SEED).unwrap();
+    fs::write(folder.path.join("server.key"), SERVER_SEED).unwrap();
+    fs::write(folder.path.join("server.der"), build_extended_delegation()).unwrap();
+    let packed = Command::new(find_binary("nak-pack"))
+        .current_dir(&folder.path)
+        .args(["pack", "pages", "--key", "publisher.key", "--out", "site.nak"])
+        .output()
+        .unwrap();
+    assert!(packed.status.success(), "{}", String::from_utf8_lossy(&packed.stderr));
+
+    let nakd = Nakd::start(
+        &folder.path,
+        &["--delegation", "server.der", "--server-key", "server.key"],
+    );
+    let Some(page) = folder.draw(&format!("{}/?{}", nakd.origin, nakd.key)) else {
+        return;
+    };
+    let page = page.unwrap().text;
+    assert!(page.contains("the page of the server"), "{page}");
+}
+
+fn build_extended_delegation() -> Vec<u8> {
+    let publisher = SigningKey::from_bytes(&PUBLISHER_SEED);
+    let params = DelegationParams {
+        serial: 1,
+        not_before: 0,
+        not_after: NO_EXPIRATION_SECS,
+        publisher_pubkey: publisher.verifying_key().to_bytes(),
+        server_pubkey: SigningKey::from_bytes(&SERVER_SEED).verifying_key().to_bytes(),
+        sans: &[DelegationSan::Ipv4([127, 0, 0, 1])],
+        key_chain: None,
+        extra_extensions: &UNKNOWN_EXTENSION,
+    };
+    let mut tbs = [0; MAX_DELEGATION_TBS_BYTES];
+    let len = encode_delegation_tbs(&params, &mut tbs).unwrap();
+    let signature = publisher.sign(&tbs[..len]).to_bytes();
+    let mut cert = [0; MAX_DELEGATION_CERT_BYTES];
+    let len = encode_delegation_cert(&tbs[..len], &signature, &mut cert).unwrap();
+    cert[..len].to_vec()
+}
+
+// One build for each, since a build of both picks other features of their crates and `nak-pack` builds again
+fn build_binaries() {
+    for package in ["nak-pack", "nakd"] {
+        let build = Command::new(env!("CARGO"))
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args(["build", "--offline", "-p", package, "--target-dir", TARGET])
+            .env("CARGO_PROFILE_DEV_DEBUG", "0")
+            .status();
+        assert!(build.unwrap().success(), "the build of {package} failed");
+    }
 }
 
 fn find_binary(name: &str) -> PathBuf {

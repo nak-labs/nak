@@ -3,6 +3,9 @@ use std::io::{BufRead, BufReader, PipeReader, PipeWriter, pipe};
 use std::net::Shutdown;
 use std::process::{self, Child, Command, ExitCode, Stdio};
 
+use nak_abi::wire::{ERR_UNSUPPORTED, MUX_KIND_OPTIONAL, MUX_MAX_OPTIONAL_PAYLOAD, MuxFrameHeader, NAK1_WIRE_VERSION};
+use nak_transport::{MIN_WRITE_ROOM, MuxRole, TcpMux};
+
 use super::reload::build_flight1;
 use super::*;
 use crate::router::{AppError, Reply};
@@ -57,6 +60,73 @@ fn tcp_request_log_records_outcome_strips_query_and_tracks_aborts() {
         let fields = format!("QUERY app=hello result={result} bytes=0");
         nakd.check_request_line(&fields, "0 first_ms=- total_ms=", "/stuck");
     }
+}
+
+// Catches a server that closes the connection of a newer client at its first unknown operation or flag, that waits for
+// the rest of a header it cannot read, or that resets such a stream with another code, over QUIC and over TCP
+#[test]
+fn a_client_whose_unknown_operation_and_flag_are_reset_gets_its_query_answered_on_the_same_connection() {
+    let site = Site::create();
+    site.dir.write("index.nak", &build_image(&PUBLISHER_KEY, None));
+    site.dir.write("small.txt", b"small-ok");
+    let mut nakd = NakdProcess::spawn(build_command(), &site);
+    let port = nakd.read_port();
+    let unknown = [
+        vec![NAK1_WIRE_VERSION, WIRE_OP_STREAM + 1],
+        vec![NAK1_WIRE_VERSION, WIRE_OP_QUERY, 1 << 1, 0],
+    ];
+    let query = build_request(WIRE_OP_QUERY, b"", b"/small.txt", b"", 0);
+
+    let mut quic = RealQuicClient::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+    let mut tcp = RealClient::connect(port);
+    for request in unknown {
+        assert_eq!(quic.ask(&request), Err(u64::from(ERR_UNSUPPORTED)), "QUIC {request:?}");
+        let stream = tcp.open(request.clone());
+        assert_eq!(tcp.read_reset(stream), ERR_UNSUPPORTED, "TCP {request:?}");
+    }
+    for reply in [quic.ask(&query).unwrap(), tcp.ask(query)] {
+        assert_eq!(&reply[size_of::<ResponseHeader>()..], b"small-ok");
+    }
+}
+
+// Catches a server that closes the connection at an optional mux frame or reads its payload as the next frame
+#[test]
+fn a_tcp_client_that_sends_an_optional_frame_gets_its_query_answered_on_the_same_connection() {
+    let site = Site::create();
+    site.dir.write("index.nak", &build_image(&PUBLISHER_KEY, None));
+    site.dir.write("small.txt", b"small-ok");
+    let mut nakd = NakdProcess::spawn(build_command(), &site);
+    let mut socket = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, nakd.read_port())).unwrap();
+    let config = build_client_tls_config(None, Arc::new(SystemClock), Arc::default()).unwrap();
+    let mut tls = ClientConnection::new(config, ServerName::try_from("127.0.0.1").unwrap()).unwrap();
+    let mut link = rustls::Stream::new(&mut tls, &mut socket);
+
+    let mut mux = TcpMux::new(MuxRole::Client, Instant::now());
+    let query = build_request(WIRE_OP_QUERY, b"", b"/small.txt", b"", 0);
+    mux.open_stream(query, MUX_FILE_INITIAL_CREDIT, true).unwrap();
+    let mut frames = [0; MIN_WRITE_ROOM];
+    let len = mux.poll_write(&mut frames);
+    let optional = MuxFrameHeader::new(0, MUX_KIND_OPTIONAL, MUX_MAX_OPTIONAL_PAYLOAD).unwrap();
+    link.write_all(&optional.to_le_bytes()).unwrap();
+    link.write_all(&vec![0xFF; MUX_MAX_OPTIONAL_PAYLOAD as usize]).unwrap();
+    link.write_all(&frames[..len]).unwrap();
+    link.flush().unwrap();
+
+    let mut body = Vec::new();
+    let mut is_done = false;
+    while !is_done {
+        let mut received = [0; 1024];
+        let len = link.read(&mut received).unwrap();
+        assert!(len > 0, "the server closed the connection");
+        for event in mux.feed_bytes(&received[..len], Instant::now()).unwrap() {
+            match event {
+                MuxEvent::Data { payload, .. } => body.extend(payload),
+                MuxEvent::Fin { .. } => is_done = true,
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(body, b"small-ok");
 }
 
 #[test]

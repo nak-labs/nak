@@ -5,7 +5,7 @@ use std::time::Duration;
 use nak_abi::delegation::DelegationSan;
 use nak_abi::route::split_route;
 use nak_abi::wire::{
-    ERR_CANCELLED, ERR_WIRE_VERSION_BASE, Flight1RequestHeader, MAX_RESPONSE_BYTES, MAX_SLUG_BYTES,
+    ERR_CANCELLED, ERR_UNSUPPORTED, ERR_WIRE_VERSION_BASE, Flight1RequestHeader, MAX_RESPONSE_BYTES, MAX_SLUG_BYTES,
     MAX_SQE_SEND_BYTES_PER_FRAME, MAX_STREAM_CHUNK_BYTES, MUX_KIND_CREDIT, MUX_KIND_DATA, MUX_KIND_HEADERS,
     MUX_MAX_DATA_PAYLOAD, MUX_MAX_STREAMS, MuxFrameHeader, NAK1_WIRE_VERSION, TRANSPORT_ERR_OVERSIZED, WIRE_OP_STREAM,
 };
@@ -2587,7 +2587,7 @@ fn a_malformed_head_stopped_in_the_batch_that_opened_it_closes_the_tcp_connectio
     let mut harness = Harness::new();
     let mut client = harness.connect_tcp();
     let mut query = build_request(WIRE_OP_QUERY, b"", b"/hello.bin", b"", 0);
-    query[offset_of!(RequestHeader, wire_op)] = 99;
+    query[offset_of!(RequestHeader, wire_op)] = 0;
     let (_, is_open) = send_in_one_batch(&mut harness, &mut client, &query, true);
     assert!(!is_open);
 }
@@ -2622,6 +2622,54 @@ fn a_request_of_another_wire_version_is_reset_with_the_version_of_the_server_and
         let lines = harness.core.shared().run_housekeeping(harness.now, NOW);
         assert!(
             lines.iter().any(|line| line == "refused 2 requests (wire_version=2)"),
+            "{transport:?} {lines:?}"
+        );
+    }
+}
+
+// Catches an unknown operation or flag that closes its connection as a malformed head does, a parse that reads the
+// lengths after it, a body that stays reserved or open for it, and a refusal left out of the summary
+#[test]
+fn a_request_with_an_unknown_operation_or_flag_is_reset_and_its_connection_serves_on_both_transports() {
+    let set_flags = |mut request: Vec<u8>, flags: u16| {
+        request[2..4].copy_from_slice(&flags.to_le_bytes());
+        request
+    };
+    // A body past the largest one, which a parse of the rest of the header refuses with a close
+    let mut query = build_request(WIRE_OP_QUERY, b"", b"/small.txt", b"", u32::MAX);
+    query.extend_from_slice(&[7; 100]);
+    let mut requests: Vec<Vec<u8>> = [WIRE_OP_STREAM + 1, u8::MAX]
+        .map(|op| {
+            let mut request = query.clone();
+            request[offset_of!(RequestHeader, wire_op)] = op;
+            request
+        })
+        .into();
+    requests.extend([1 << 1, 1 << 15].map(|flags| set_flags(query.clone(), flags)));
+    for transport in [Transport::Quic, Transport::Tcp] {
+        let mut harness = Harness::new();
+        harness.dir.write("small.txt", b"small-ok");
+        let mut client = Client::connect(&mut harness, transport);
+        for request in &requests {
+            let stream = client.send_unfinished(&mut harness, request);
+            let seen = client.read(&mut harness, stream);
+            assert_eq!(
+                seen,
+                Seen::Reset(Vec::new(), ERR_UNSUPPORTED),
+                "{transport:?} {:?}",
+                &request[..4]
+            );
+        }
+        let small = client.send(&mut harness, &build_request(WIRE_OP_QUERY, b"", b"/small.txt", b"", 0));
+        assert_eq!(
+            client.read(&mut harness, small),
+            Seen::Done(build_unary_ok(b"small-ok")),
+            "{transport:?}"
+        );
+        assert_eq!(harness.core.shared().request_windows(), 0, "{transport:?}");
+        let lines = harness.core.shared().run_housekeeping(harness.now, NOW);
+        assert!(
+            lines.iter().any(|line| line == "refused 4 requests (unsupported=4)"),
             "{transport:?} {lines:?}"
         );
     }

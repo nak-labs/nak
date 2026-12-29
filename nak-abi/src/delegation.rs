@@ -4,18 +4,17 @@
 use core::fmt;
 use core::num::NonZeroU64;
 
-use crate::rotation::{ChainError, MAX_KEY_CHAIN_BYTES, validate_chain_signer};
+use crate::rotation::{ChainError, validate_chain_signer};
 
 /// Maximum Subject Alternative Name entries allowed in one delegation certificate.
 pub const MAX_DELEGATION_SANS: usize = 8;
 /// Maximum byte length of a DNS name in a delegation SAN (RFC 1035 limit).
 pub const MAX_DNS_NAME_BYTES: usize = 253;
-/// Maximum `tbsCertificate` byte length, sized to hold eight max-length DNS SANs and a key chain of
-/// `MAX_KEY_ROTATIONS` links in its extension.
-pub const MAX_DELEGATION_TBS_BYTES: usize = 2656 + MAX_KEY_CHAIN_BYTES;
-/// Maximum DER byte length of a signed delegation certificate, covering `MAX_DELEGATION_TBS_BYTES` and signature
-/// wrapper.
-pub const MAX_DELEGATION_CERT_BYTES: usize = MAX_DELEGATION_TBS_BYTES + 128;
+/// Maximum DER byte length of a signed delegation certificate. Eight max-length DNS SANs and a key chain of
+/// `MAX_KEY_ROTATIONS` links leave more than 1 KiB of it for further extensions.
+pub const MAX_DELEGATION_CERT_BYTES: usize = 16 * 1024;
+/// Maximum `tbsCertificate` byte length, `MAX_DELEGATION_CERT_BYTES` less the signature wrapper.
+pub const MAX_DELEGATION_TBS_BYTES: usize = MAX_DELEGATION_CERT_BYTES - 128;
 /// UTF-8 issuer Common Name embedded in every delegation certificate.
 // @SECURITY Distinct issuer CN separates delegations from `.nak` signatures (`SIG_DOMAIN`) under the same publisher key
 pub const DELEGATION_ISSUER_CN: &[u8] = b"nak-delegation-v1";
@@ -29,6 +28,7 @@ const FIRST_GENERALIZED_TIME_YEAR: u64 = 2050;
 const SECS_PER_DAY: u64 = 86_400;
 const TAG_INTEGER: u8 = 0x02;
 const TAG_OCTET_STRING: u8 = 0x04;
+const TAG_OID: u8 = 0x06;
 const TAG_UTC_TIME: u8 = 0x17;
 const TAG_GENERALIZED_TIME: u8 = 0x18;
 const TAG_SEQUENCE: u8 = 0x30;
@@ -67,7 +67,7 @@ const ED25519_SPKI_PREFIX: [u8; 12] = [
     0x21,
     0x00,
 ];
-const SAN_OID_AND_CRITICAL: [u8; 8] = [0x06, 0x03, 0x55, 0x1D, 0x11, 0x01, 0x01, 0xFF];
+const SAN_OID_AND_CRITICAL: [u8; 8] = [TAG_OID, 0x03, 0x55, 0x1D, 0x11, 0x01, 0x01, 0xFF];
 const AKI_PREFIX: [u8; 13] = [
     TAG_SEQUENCE,
     0x2B,
@@ -86,8 +86,14 @@ const AKI_PREFIX: [u8; 13] = [
 // The OID 2.25.99354029547267441069601160263402906978 of the key chain extension, under the UUID arc of ITU-T X.667.
 // The extension is non-critical, so rustls-webpki 0.103.17 accepts the leaf when nakd builds its TLS config.
 const KEY_CHAIN_OID: [u8; 22] = [
-    0x06, 0x14, 0x69, 0x81, 0x95, 0xBE, 0xF1, 0xF6, 0xDF, 0x9E, 0xC2, 0xAB, 0xE7, 0xB6, 0xB2, 0x9C, 0x9C, 0xB9, 0x9E,
-    0xA7, 0xCA, 0x62,
+    TAG_OID, 0x14, 0x69, 0x81, 0x95, 0xBE, 0xF1, 0xF6, 0xDF, 0x9E, 0xC2, 0xAB, 0xE7, 0xB6, 0xB2, 0x9C, 0x9C, 0xB9,
+    0x9E, 0xA7, 0xCA, 0x62,
+];
+/// The encoded OIDs of the subjectAltName, the authorityKeyIdentifier and the key chain, each with a fixed position.
+const POSITIONED_OIDS: [&[u8]; 3] = [
+    &[TAG_OID, 0x03, 0x55, 0x1D, 0x11],
+    &[TAG_OID, 0x03, 0x55, 0x1D, 0x23],
+    &KEY_CHAIN_OID,
 ];
 const SIGNATURE_PREFIX: [u8; 3] = [0x03, 0x41, 0x00];
 const UTC_TIME_DIGITS: usize = 12;
@@ -133,6 +139,9 @@ pub struct DelegationParams<'a> {
     pub sans             : &'a [DelegationSan<'a>],
     /// The key chain from the genesis key to `publisher_pubkey`, written after `authorityKeyIdentifier` when present.
     pub key_chain        : Option<&'a [u8]>,
+    /// The encoded extensions after the key chain, empty when there are none. Each one is an OID and an `OCTET STRING`
+    /// without a `critical` field, in strictly ascending order of the OID bytes.
+    pub extra_extensions : &'a [u8],
 }
 
 /// Parsed delegation fields whose publisher signature has not been verified yet.
@@ -157,6 +166,9 @@ pub struct ParsedDelegation<'a> {
     /// The key chain from the genesis key to `publisher_pubkey`, whose shape and last key the parse checked.
     /// Callers verify its signatures before they trust its genesis key.
     pub key_chain        : Option<&'a [u8]>,
+    /// The encoded extensions after the key chain that this version does not know, whose shape and order the parse
+    /// checked.
+    pub extra_extensions : &'a [u8],
     sans                 : [DelegationSan<'a>; MAX_DELEGATION_SANS],
     san_count            : usize,
 }
@@ -278,7 +290,8 @@ pub fn encode_delegation_tbs(params: &DelegationParams<'_>, out: &mut [u8]) -> R
         }
         None => 0,
     };
-    let extensions_len = calculate_tlv_size(san_len) + aki_len + key_chain_len;
+    validate_extra_extensions(params.extra_extensions)?;
+    let extensions_len = calculate_tlv_size(san_len) + aki_len + key_chain_len + params.extra_extensions.len();
     let tbs_len = VERSION_V3.len()
         + calculate_tlv_size(serial.bytes().len())
         + ED25519_ALGORITHM.len()
@@ -331,6 +344,7 @@ pub fn encode_delegation_tbs(params: &DelegationParams<'_>, out: &mut [u8]) -> R
         writer.write_header(TAG_OCTET_STRING, chain.len())?;
         writer.write_bytes(chain)?;
     }
+    writer.write_bytes(params.extra_extensions)?;
     Ok(writer.at)
 }
 
@@ -359,7 +373,8 @@ pub fn encode_delegation_cert(
 
 /// Parses a DER X.509v3 delegation certificate and re-encodes `tbsCertificate` to enforce canonical encoding.
 /// Callers must verify `publisher_sig` over `tbs_der` with `publisher_pubkey` before trusting the result.
-// @SECURITY Re-encoding `tbsCertificate` rejects non-canonical lengths, duplicate or unknown extensions, and unexpected tags
+// @SECURITY Re-encoding `tbsCertificate` rejects non-canonical lengths, duplicate or critical unknown extensions, and
+// unexpected tags
 pub fn parse_delegation_cert(der: &[u8]) -> Result<ParsedDelegation<'_>, DelegationError> {
     if der.len() > MAX_DELEGATION_CERT_BYTES {
         return Err(DelegationError::TooLong(der.len()));
@@ -410,16 +425,16 @@ pub fn parse_delegation_cert(der: &[u8]) -> Result<ParsedDelegation<'_>, Delegat
     }
     extensions.expect_bytes(&AKI_PREFIX)?;
     let publisher_pubkey = extensions.read_array::<32>()?;
-    let key_chain = if extensions.rest.is_empty() {
-        None
-    } else {
-        let mut key_chain_extension = extensions.read_nested(TAG_SEQUENCE)?;
-        key_chain_extension.expect_bytes(&KEY_CHAIN_OID)?;
-        let chain = key_chain_extension.read_value(TAG_OCTET_STRING)?;
-        key_chain_extension.finish()?;
-        Some(chain)
-    };
-    extensions.finish()?;
+    let mut key_chain = None;
+    let mut extra_extensions = extensions.rest;
+    if !extensions.rest.is_empty() {
+        let mut extension = extensions.read_nested(TAG_SEQUENCE)?;
+        if extension.expect_bytes(&KEY_CHAIN_OID).is_ok() {
+            key_chain = Some(extension.read_value(TAG_OCTET_STRING)?);
+            extension.finish()?;
+            extra_extensions = extensions.rest;
+        }
+    }
 
     let parsed = ParsedDelegation {
         serial,
@@ -430,6 +445,7 @@ pub fn parse_delegation_cert(der: &[u8]) -> Result<ParsedDelegation<'_>, Delegat
         publisher_sig,
         tbs_der: tbs.encoded,
         key_chain,
+        extra_extensions,
         sans,
         san_count,
     };
@@ -441,6 +457,7 @@ pub fn parse_delegation_cert(der: &[u8]) -> Result<ParsedDelegation<'_>, Delegat
         server_pubkey,
         sans: parsed.sans(),
         key_chain,
+        extra_extensions,
     };
     let mut canonical = [0; MAX_DELEGATION_TBS_BYTES];
     let canonical_len = encode_delegation_tbs(&params, &mut canonical)?;
@@ -686,6 +703,37 @@ fn calculate_tlv_size(content_len: usize) -> usize {
         _ => 3,
     };
     1 + len_size + content_len
+}
+
+// @SECURITY An extension that encodes `critical` is refused, since canonical DER leaves out `FALSE` and a critical
+// extension that this version does not know has to fail
+fn validate_extra_extensions(bytes: &[u8]) -> Result<(), DelegationError> {
+    let mut extensions = DerReader { rest: bytes };
+    let mut previous_oid: &[u8] = &[];
+    while !extensions.rest.is_empty() {
+        let mut extension = extensions.read_nested(TAG_SEQUENCE)?;
+        let oid = extension.read_element()?;
+        extension.read_value(TAG_OCTET_STRING)?;
+        extension.finish()?;
+        let is_valid = oid.tag == TAG_OID && is_canonical_oid(oid.value) && !POSITIONED_OIDS.contains(&oid.encoded);
+        if !is_valid || oid.value <= previous_oid {
+            return Err(DelegationError::Malformed);
+        }
+        previous_oid = oid.value;
+    }
+    Ok(())
+}
+
+/// Whether each number of the OID has its shortest form and the last one ends with the value.
+fn is_canonical_oid(value: &[u8]) -> bool {
+    let mut is_number_start = true;
+    for &byte in value {
+        if is_number_start && byte == 0x80 {
+            return false;
+        }
+        is_number_start = byte < 0x80;
+    }
+    is_number_start && !value.is_empty()
 }
 
 #[expect(clippy::indexing_slicing, reason = "the match keeps digits at 1 to 8 bytes")]
