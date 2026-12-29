@@ -39,6 +39,8 @@ const INLINE_MAX_SIDE: u16 = 4096;
 const INLINE_PIXELS_PER_JOB: u64 = 200_000;
 pub(crate) const RGBA_BYTES: usize = 4;
 const MAX_PNG_IMAGE_DATA_SLACK: u64 = 64 << 10;
+const JPEG_MAX_MCU_SIDE: u32 = 32;
+const JPEG_FACTOR_3_MCU_SIDE: u32 = 24;
 #[rustfmt::skip]
 const ADAM7_PASSES: [Adam7Pass; 7] = [
     Adam7Pass { x_offset: 0, x_step: 8, y_offset: 0, y_step: 8 },
@@ -714,11 +716,11 @@ fn parse_jpeg_header(bytes: &[u8]) -> Result<ImageHeader, BrokenImage> {
     decoder.decode_headers().map_err(to_bad_header)?;
     let (width, height) = decoder.dimensions().unwrap_or_default();
     let [width, height] = [width, height].map(|side| side as u32);
-    let decoder_bytes = markers.calculate_decoder_bytes([width, height]);
+    let decoder_bytes = calculate_jpeg_decoder_bytes(&decoder, [width, height]);
     Ok(ImageHeader {
         size: validate_size(width, height, decoder_bytes)?,
         orientation: markers.parse_orientation(bytes),
-        format: if markers.is_multi_scan() {
+        format: if decoder.buffers_all_coefficients() == Some(true) {
             ImageFormat::MultiScanJpeg
         } else {
             ImageFormat::Jpeg
@@ -726,6 +728,29 @@ fn parse_jpeg_header(bytes: &[u8]) -> Result<ImageHeader, BrokenImage> {
         has_alpha: false,
         decoder_bytes: decoder_bytes as u32,
     })
+}
+
+// @WORKAROUND zune-jpeg 0.5.19 buffers the coefficients of the whole picture of a multi-scan file and has no limit for
+// them. A progressive file takes an `i16` per coefficient and 8 B per block, a baseline file an `i32`, over whole MCUs
+// of 32 pixels in width and of 32 or 24 in height, for factors of 4 and 3.
+// Remove once the crate takes a memory limit from its options.
+// Breaks at a version that buffers more, so a new version needs the measurement again
+fn calculate_jpeg_decoder_bytes(decoder: &JpegDecoder<ZCursor<&[u8]>>, [width, height]: [u32; 2]) -> u64 {
+    if decoder.buffers_all_coefficients() != Some(true) {
+        return 0;
+    }
+    let mcu_w = width.next_multiple_of(JPEG_MAX_MCU_SIDE);
+    let mcu_h = (height.next_multiple_of(JPEG_MAX_MCU_SIDE)).max(height.next_multiple_of(JPEG_FACTOR_3_MCU_SIDE));
+    let components = decoder
+        .input_colorspace()
+        .map_or(0, |color| color.num_components() as u64);
+    let coefficients = components * u64::from(mcu_w) * u64::from(mcu_h);
+    let is_progressive = decoder.decoded_scans().is_some();
+    if is_progressive {
+        2 * coefficients + coefficients / 8
+    } else {
+        4 * coefficients
+    }
 }
 
 // A browser ignores the EXIF of a WebP file, so its orientation is 1
@@ -767,10 +792,12 @@ fn create_png_decoder(bytes: &[u8]) -> png::Decoder<Cursor<&[u8]>> {
     decoder
 }
 
+// The Host does not read the ICC profile and the Extended XMP, so a limit of 0 drops them
 fn build_jpeg_options() -> DecoderOptions {
     (DecoderOptions::default())
         .set_max_width(MAX_SIDE as usize)
         .set_max_height(MAX_SIDE as usize)
+        .jpeg_set_max_metadata_size(0)
         .jpeg_set_out_colorspace(ColorSpace::RGBA)
 }
 
@@ -840,7 +867,7 @@ fn calculate_png_raw_bytes(info: &png::Info) -> u64 {
 
 fn decode_jpeg(bytes: &[u8], pixels: &mut [u8]) -> Result<(), BrokenImage> {
     let markers = walk_jpeg_markers(bytes)?;
-    markers.check_past_first_scan(bytes).map_err(BrokenImage::BadBody)?;
+    (markers.check_tables_past_first_scan(bytes)).map_err(BrokenImage::BadBody)?;
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), build_jpeg_options());
     decoder.decode_headers().map_err(to_bad_body)?;
     if decoder.output_buffer_size() != Some(pixels.len()) {

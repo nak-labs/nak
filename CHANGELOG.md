@@ -27,9 +27,12 @@
 - Rows of `about:settings` keep one description each, and a tooltip on an option explains what it does
 - Markdown pages after the first one in a run open about 10 ms faster (down from 12 ms), since the embedded viewer is translated to machine code once per run
 - Skipped file notices in `Site::notices` and `Server::reload_catalog` start with `warning: `
+- Progressive JPEG pictures decode in 22% to 29% less time and most other JPEG pictures in 11% to 18% less
+- The largest color JPEG that opens is 51 megapixels when progressive and 33 when each color has a separate scan (both down from 53)
 
 ### Fixed
 
+- A JPEG with a very large color profile or extended metadata shows its picture
 - A theme draft in `about:themes` keeps its colors for `nak` when switching to **Palette for an app**, which now uses its own separate draft file
 - `nakd` keeps serving when stdout is closed, full, or failing to write
 - On Windows, dragging a window up from below the bottom edge of the screen no longer lags behind the pointer (most noticeable on GPUs without `MAILBOX`, such as integrated AMD graphics)

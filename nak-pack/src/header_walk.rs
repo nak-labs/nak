@@ -17,26 +17,14 @@ pub const JPEG_SOS: u8 = 0xDA;
 pub const JPEG_DHT: u8 = 0xC4;
 pub const JPEG_DQT: u8 = 0xDB;
 pub const JPEG_APP1: u8 = 0xE1;
-pub const JPEG_APP2: u8 = 0xE2;
 pub const EXIF_HEAD: &[u8] = b"Exif\0\0";
 pub const ORIENTATION_TAG: u16 = 0x0112;
 pub const SHORT_TYPE: u16 = 3;
-pub const ICC_HEAD: &[u8] = b"ICC_PROFILE\0";
-pub const ICC_CHUNK_FIELDS_BYTES: usize = 2;
-pub const XMP_EXTENSION_HEAD: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
-pub const XMP_EXTENSION_FIELDS_BYTES: usize = 40;
-pub const GAIN_MAP_HEAD: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
-pub const GAIN_MAP_VERSION_BYTES: usize = 4;
 pub const MAX_JPEG_SEGMENTS: usize = 4096;
 pub const MAX_JPEG_HUFFMAN_TABLES: usize = 64;
 pub const MAX_JPEG_QUANT_TABLES: usize = 64;
 pub const MAX_JPEG_FILE_HUFFMAN_TABLES: usize = 4096;
 pub const MAX_JPEG_STRAY_BYTES: usize = 64 << 10;
-pub const MAX_JPEG_ICC_CHUNKS: usize = 255;
-pub const MAX_JPEG_ICC_BYTES: usize = 4 << 20;
-pub const MAX_JPEG_EXTENDED_XMP_SEGMENTS: usize = 1024;
-pub const MAX_JPEG_EXTENDED_XMP_BYTES: usize = 32 << 20;
-pub const MAX_JPEG_GAIN_MAPS: usize = 8;
 pub const PNG_CHUNK_FRAME_BYTES: usize = 12;
 pub const MAX_PNG_CHUNKS: usize = 4096;
 pub const MAX_PNG_EXIF_BYTES: usize = 1 << 20;
@@ -48,8 +36,6 @@ const VP8_HEADER_BYTES: usize = 10;
 const VP8_START_CODE: &[u8] = &[0x9D, 0x01, 0x2A];
 const VP8L_SIGNATURE: u8 = 0x2F;
 const JPEG_EOI: u8 = 0xD9;
-const JPEG_MAX_MCU_SIDE: u32 = 32;
-const JPEG_FACTOR_3_MCU_SIDE: u32 = 24;
 const JPEG_TABLE_HEAD_BITS: u8 = 0x13;
 const JPEG_HUFFMAN_COUNTS: usize = 16;
 const JPEG_MAX_HUFFMAN_SYMBOLS: usize = 256;
@@ -96,60 +82,26 @@ pub struct PngChunk {
 }
 
 /// The segments of a JPEG up to its first scan.
-#[rustfmt::skip]
 pub struct JpegMarkers {
-    scan_start       : Option<usize>,
-    is_multi_scan    : bool,
-    frame_size       : [u32; 2],
-    frame_components : u8,
-    huffman_tables   : usize,
-    exif             : Option<Range<usize>>,
-    metadata         : JpegMetadata,
+    scan_start: Option<usize>,
+    frame_size: [u32; 2],
+    huffman_tables: usize,
+    exif: Option<Range<usize>>,
 }
 
 impl JpegMarkers {
-    /// A progressive JPEG, or one whose first scan leaves out a component of its frame, which zune-jpeg decodes from the
-    /// coefficients of the whole picture.
-    pub fn is_multi_scan(&self) -> bool {
-        self.is_multi_scan
-    }
-
     /// The EXIF orientation of the picture in `bytes`, 1 when its EXIF is absent or does not hold one.
     pub fn parse_orientation(&self, bytes: &[u8]) -> u16 {
         parse_orientation(bytes, self.exif.clone())
     }
 
-    // @WORKAROUND zune-jpeg 0.5.16-rc3 keeps one `Vec<i16>` of coefficients per component for the whole picture of a
-    // multi-scan file, grown by `resize`, which ends the process when memory runs out. An `i16` per coefficient makes
-    // the count 2 * Nf bytes per pixel for Nf components, over whole MCUs of 32 pixels in width and of 32 or 24 in
-    // height, for factors of 4 and 3.
-    // Remove once the crate holds those bytes under a limit the Host sets.
-    // Breaks with etemesi254/zune-image#506, which turns the coefficients into `i32` and doubles the bytes
-    pub fn calculate_decoder_bytes(&self, [width, height]: [u32; 2]) -> u64 {
-        if !self.is_multi_scan {
-            return 0;
-        }
-        let mcu_w = width.next_multiple_of(JPEG_MAX_MCU_SIDE);
-        let mcu_h = (height.next_multiple_of(JPEG_MAX_MCU_SIDE)).max(height.next_multiple_of(JPEG_FACTOR_3_MCU_SIDE));
-        2 * u64::from(self.frame_components) * u64::from(mcu_w) * u64::from(mcu_h)
-    }
-
-    /// Counts the Huffman tables and the metadata that zune-jpeg reads behind the first scan of `bytes` on top of those
-    /// ahead of it, and gives the cap they pass.
-    pub fn check_past_first_scan(&self, bytes: &[u8]) -> Result<(), String> {
-        self.check_tables_past_first_scan(bytes)?;
-        self.check_metadata_past_first_scan(bytes)
-    }
-
-    // @SECURITY zune-jpeg 0.5.16-rc3 parses the DHT segments between the scans of a progressive file and behind the last
-    // scan of every file without a count (`decode_mcu_ycbcr_progressive_inner` and `advance_to_next_sos` with
-    // `final_scan`). Every DHT the crate reads past the first scan starts at an FF C4 there, so the tables it would parse
-    // behind every such FF C4 bound what it parses, on top of the tables ahead of the scan. A segment that runs past the
-    // file is one the crate fails to read
-    //
-    // @WORKAROUND zune-jpeg 0.5.16-rc3 builds each of those tables. Remove once a release carries
-    // etemesi254/zune-image#559, which keeps one per slot
-    fn check_tables_past_first_scan(&self, bytes: &[u8]) -> Result<(), String> {
+    /// Counts the Huffman tables behind the first scan of `bytes` on top of those ahead of it, and gives the cap they
+    /// pass.
+    // @SECURITY zune-jpeg 0.5.19 builds every table of the DHT segments between the scans of a progressive file and
+    // behind the last scan of every file, and 931,840 tables of one symbol took 1.73 s. Every DHT the crate reads past the
+    // first scan starts at an FF C4 there, so the tables behind every such FF C4 bound what it builds. A segment that runs
+    // past the file is one the crate fails to read
+    pub fn check_tables_past_first_scan(&self, bytes: &[u8]) -> Result<(), String> {
         let Some(scan_start) = self.scan_start else {
             return Ok(());
         };
@@ -166,29 +118,6 @@ impl JpegMarkers {
             tables += count_tables(body, MAX_JPEG_FILE_HUFFMAN_TABLES - tables, parse_huffman_table_len);
             if tables > MAX_JPEG_FILE_HUFFMAN_TABLES {
                 return Err(format!("more than {MAX_JPEG_FILE_HUFFMAN_TABLES} Huffman tables"));
-            }
-        }
-        Ok(())
-    }
-
-    // The crate reads an APP1 or an APP2 behind the first scan at every FF E1 and FF E2 it meets there, so the segments
-    // behind every such pair bound what it keeps, on top of the metadata ahead of the scan
-    fn check_metadata_past_first_scan(&self, bytes: &[u8]) -> Result<(), String> {
-        let Some(scan_start) = self.scan_start else {
-            return Ok(());
-        };
-        let mut metadata = self.metadata;
-        for marker in [JPEG_APP1, JPEG_APP2] {
-            for found in memchr::memmem::find_iter(bytes.get(scan_start..).unwrap_or_default(), &[0xFF, marker]) {
-                let len_at = scan_start + found + 2;
-                let Some(&[high, low]) = bytes.get(len_at..len_at + 2) else {
-                    break;
-                };
-                let end = len_at + usize::from(u16::from_be_bytes([high, low]));
-                let Some(payload) = bytes.get(len_at + 2..end) else {
-                    continue;
-                };
-                metadata.record_segment(marker, payload)?;
             }
         }
         Ok(())
@@ -319,28 +248,20 @@ pub fn parse_png_chunk(bytes: &[u8], at: usize) -> Option<PngChunk> {
     })
 }
 
-// @WORKAROUND zune-jpeg 0.5.16-rc3 keeps the components of a scan private and does not tell which path a file takes, so a
-// walk of the markers up to the first scan finds a multi-scan file, and a walk that does not reach a scan counts the file
-// as multi-scan. The walk finds the markers as `decode_headers` does, which skips every FF and 00 after an FF, takes a
-// marker only when the byte before it is FF, and reads a length after every marker ahead of the scan.
-// Remove the multi-scan mark once `buffers_all_coefficients` ships (etemesi254/zune-image#550).
-// Breaks if `decode_headers` finds the markers another way, which lets a file past the count of its memory
+// The walk finds the markers as `decode_headers` of zune-jpeg 0.5.19 does, which skips every FF and 00 after an FF, takes
+// a marker only when the byte before it is FF, and reads a length after every marker ahead of the scan.
 //
-// @SECURITY `decode_headers` took 1.42 s on 931,840 DHT tables, 79 ms on 4.2 M minimal APPn and 69 ms on 16 MiB of fill
-// bytes it reads one at a time. An honest file defines up to 8 Huffman tables and 4 quantization tables and carries
-// metadata of several MB in a few hundred segments, so the caps count segments, tables and the bytes between
-// segments. The bytes inside a segment stay outside every cap
+// @SECURITY `decode_headers` took 1.74 s on 931,840 DHT tables, 52 ms on 4.2 M minimal APPn and 6 ms on 16 MiB of fill
+// bytes. An honest file defines up to 8 Huffman tables and 4 quantization tables and carries metadata of several MB in a
+// few hundred segments, so the caps count segments, tables and the bytes between segments. The bytes inside a segment
+// stay outside every cap
 pub fn walk_jpeg_markers(bytes: &[u8]) -> Result<JpegMarkers, BrokenHeader> {
     let mut markers = JpegMarkers {
         scan_start: None,
-        is_multi_scan: true,
         frame_size: [0; 2],
-        frame_components: 0,
         huffman_tables: 0,
         exif: None,
-        metadata: JpegMetadata::default(),
     };
-    let mut frame_marker = 0;
     let mut segments = 0;
     let mut quant_tables = 0;
     let mut stray_bytes = 0;
@@ -373,12 +294,9 @@ pub fn walk_jpeg_markers(bytes: &[u8]) -> Result<JpegMarkers, BrokenHeader> {
             return Ok(markers);
         };
         if marker == JPEG_SOS {
-            let Some(&scan_components) = payload.first() else {
-                return Ok(markers);
-            };
-            markers.scan_start = Some(code + 1 + len);
-            markers.is_multi_scan =
-                frame_marker == 0 || matches!(frame_marker, 0xC2 | 0xCA) || scan_components < markers.frame_components;
+            if !payload.is_empty() {
+                markers.scan_start = Some(code + 1 + len);
+            }
             return Ok(markers);
         }
         segments += 1;
@@ -387,9 +305,6 @@ pub fn walk_jpeg_markers(bytes: &[u8]) -> Result<JpegMarkers, BrokenHeader> {
                 "more than {MAX_JPEG_SEGMENTS} segments ahead of the first scan"
             )));
         }
-        (markers.metadata)
-            .record_segment(marker, payload)
-            .map_err(BrokenHeader::BadHeader)?;
         match marker {
             JPEG_DHT => {
                 let most = MAX_JPEG_HUFFMAN_TABLES - markers.huffman_tables;
@@ -413,8 +328,6 @@ pub fn walk_jpeg_markers(bytes: &[u8]) -> Result<JpegMarkers, BrokenHeader> {
                 markers.exif = Some(code + 3 + EXIF_HEAD.len()..code + 1 + len);
             }
             0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
-                frame_marker = marker;
-                markers.frame_components = payload.get(5).copied().unwrap_or_default();
                 if let Some(&[h0, h1, w0, w1]) = payload.get(1..5) {
                     markers.frame_size = [[w0, w1], [h0, h1]].map(|side| u16::from_be_bytes(side).into());
                 }
@@ -479,70 +392,6 @@ pub fn walk_webp_chunks(bytes: &[u8]) -> Result<(), BrokenHeader> {
     Ok(())
 }
 
-// @SECURITY zune-jpeg 0.5.16-rc3 keeps every ICC chunk (`headers.rs` line 831), every Extended XMP segment (`headers.rs`
-// line 750) and every gain map record of an APP2 it reads, ahead of the first scan and behind it, and joins the Extended XMP once
-// more (`reassemble_extended_xmp`). A `Vec::push` that finds no memory ends the process, and tiny chunks cost an
-// allocation each, so the caps bound the count and the bytes. The count of an ICC chunk is one byte, so 255 chunks hold
-// a whole profile, and the largest profile of the Windows color folder, PSOuncoated_v3_FOGRA52.icc, has 2,195,580 B.
-// Extended XMP carries the depth map and the original of a phone portrait in a few MB and tens of MB at most, in
-// segments of up to 65,458 B, of which 32 MiB take 513. An Ultra HDR file writes one gain map record in its primary
-// image and one in its gain map image
-//
-// @WORKAROUND zune-jpeg 0.5.16-rc3 keeps that metadata without a limit.
-// Remove the caps of the bytes once `jpeg_set_max_metadata_size` ships (etemesi254/zune-image#560), and the cap of the
-// gain maps once #561 ships.
-// Breaks if a version keeps another kind of segment, which the caps do not count
-#[rustfmt::skip]
-#[derive(Clone, Copy, Default)]
-struct JpegMetadata {
-    icc_chunks   : usize,
-    icc_bytes    : usize,
-    xmp_segments : usize,
-    xmp_bytes    : usize,
-    gain_maps    : usize,
-}
-
-impl JpegMetadata {
-    // Sorts the segment as `parse_app1` and `parse_app2` of the crate do
-    fn record_segment(&mut self, marker: u8, payload: &[u8]) -> Result<(), String> {
-        match marker {
-            JPEG_APP2 if payload.len() > ICC_HEAD.len() + ICC_CHUNK_FIELDS_BYTES && payload.starts_with(ICC_HEAD) => {
-                self.icc_chunks += 1;
-                self.icc_bytes += payload.len() - ICC_HEAD.len() - ICC_CHUNK_FIELDS_BYTES;
-            }
-            JPEG_APP2
-                if payload.len() >= GAIN_MAP_HEAD.len() + GAIN_MAP_VERSION_BYTES
-                    && payload.starts_with(GAIN_MAP_HEAD) =>
-            {
-                self.gain_maps += 1;
-            }
-            JPEG_APP1
-                if payload.len() >= XMP_EXTENSION_HEAD.len() + XMP_EXTENSION_FIELDS_BYTES
-                    && payload.starts_with(XMP_EXTENSION_HEAD) =>
-            {
-                self.xmp_segments += 1;
-                self.xmp_bytes += payload.len() - XMP_EXTENSION_HEAD.len() - XMP_EXTENSION_FIELDS_BYTES;
-            }
-            _ => return Ok(()),
-        }
-        let caps = [
-            (self.icc_chunks, MAX_JPEG_ICC_CHUNKS, "ICC chunks"),
-            (self.icc_bytes, MAX_JPEG_ICC_BYTES, "B of ICC profile"),
-            (
-                self.xmp_segments,
-                MAX_JPEG_EXTENDED_XMP_SEGMENTS,
-                "Extended XMP segments",
-            ),
-            (self.xmp_bytes, MAX_JPEG_EXTENDED_XMP_BYTES, "B of Extended XMP"),
-            (self.gain_maps, MAX_JPEG_GAIN_MAPS, "gain map records"),
-        ];
-        match caps.into_iter().find(|&(count, cap, _)| count > cap) {
-            Some((_, cap, what)) => Err(format!("more than {cap} {what}")),
-            None => Ok(()),
-        }
-    }
-}
-
 struct RiffChunk<'a> {
     kind: [u8; 4],
     payload: &'a [u8],
@@ -557,7 +406,7 @@ fn has_png_crc(bytes: &[u8], at: usize, len: usize) -> Option<bool> {
     Some(crc32fast::hash(summed).to_be_bytes() == crc)
 }
 
-// zune-jpeg 0.5.16-rc3 builds every table of a DHT or DQT ahead of the first one it refuses, then fails the file
+// zune-jpeg 0.5.19 builds every table of a DHT or DQT ahead of the first one it refuses, then fails the file
 fn count_tables(mut body: &[u8], most: usize, read_len: fn(&[u8]) -> Option<usize>) -> usize {
     let mut tables = 0;
     while tables <= most
@@ -660,11 +509,11 @@ fn parse_png_prefix_size(bytes: &[u8]) -> PrefixSize {
     if !chunks.reaches_image_data {
         return check_size_ahead_of_data(size);
     }
-    check_prefix_size(size, chunks.parse_orientation(bytes), 0)
+    check_prefix_size(size, chunks.parse_orientation(bytes))
 }
 
-// A side of 0 waits for the whole file, since zune-jpeg 0.5.16-rc3 takes the height from a DNL ahead of the scan. A
-// frame that fails without decoder bytes is refused ahead of its scan, since the crate fails a second frame
+// A side of 0 waits for the whole file, since zune-jpeg 0.5.19 takes the height from a DNL ahead of the scan. A
+// frame past the limits is refused ahead of its scan, since the crate fails a second frame
 fn parse_jpeg_prefix_size(bytes: &[u8]) -> PrefixSize {
     let markers = match walk_jpeg_markers(bytes) {
         Ok(markers) => markers,
@@ -676,8 +525,7 @@ fn parse_jpeg_prefix_size(bytes: &[u8]) -> PrefixSize {
     if markers.scan_start.is_none() {
         return check_size_ahead_of_data(markers.frame_size);
     }
-    let decoder_bytes = markers.calculate_decoder_bytes(markers.frame_size);
-    check_prefix_size(markers.frame_size, markers.parse_orientation(bytes), decoder_bytes)
+    check_prefix_size(markers.frame_size, markers.parse_orientation(bytes))
 }
 
 fn parse_webp_prefix_size(bytes: &[u8]) -> PrefixSize {
@@ -690,7 +538,7 @@ fn parse_webp_prefix_size(bytes: &[u8]) -> PrefixSize {
         _ => parse_frame_size(chunk.kind, chunk.payload),
     });
     match size {
-        Some(size) => check_prefix_size(size, 1, 0),
+        Some(size) => check_prefix_size(size, 1),
         None => PrefixSize::MoreBytes,
     }
 }
@@ -702,8 +550,8 @@ fn check_size_ahead_of_data([width, height]: [u32; 2]) -> PrefixSize {
     }
 }
 
-fn check_prefix_size(size: [u32; 2], orientation: u16, decoder_bytes: u64) -> PrefixSize {
-    match validate_size(size[0], size[1], decoder_bytes) {
+fn check_prefix_size(size: [u32; 2], orientation: u16) -> PrefixSize {
+    match validate_size(size[0], size[1], 0) {
         Ok(size) => PrefixSize::Size(orient_size(size, orientation)),
         Err(broken) => PrefixSize::Refused(broken),
     }

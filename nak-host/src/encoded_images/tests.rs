@@ -11,13 +11,10 @@ use crate::layout::tests::{TestArena, build_column_root, build_encoded_picture};
 use crate::layout::{LayoutError, LayoutSolver};
 use nak_abi::element::UiElement;
 use nak_pack::header_walk::{
-    ANMF_HEADER_BYTES, CHUNK_HEADER_BYTES, EXIF_HEAD, GAIN_MAP_HEAD, GAIN_MAP_VERSION_BYTES, ICC_CHUNK_FIELDS_BYTES,
-    ICC_HEAD, JPEG_APP1, JPEG_APP2, JPEG_DHT, JPEG_DQT, JPEG_SOS, MAX_JPEG_EXTENDED_XMP_BYTES,
-    MAX_JPEG_EXTENDED_XMP_SEGMENTS, MAX_JPEG_FILE_HUFFMAN_TABLES, MAX_JPEG_GAIN_MAPS, MAX_JPEG_HUFFMAN_TABLES,
-    MAX_JPEG_ICC_BYTES, MAX_JPEG_ICC_CHUNKS, MAX_JPEG_QUANT_TABLES, MAX_JPEG_SEGMENTS, MAX_JPEG_STRAY_BYTES,
-    MAX_PNG_CHUNKS, MAX_PNG_EXIF_BYTES, MAX_WEBP_CHUNKS, MAX_WEBP_FRAMES, ORIENTATION_TAG, PNG_CHUNK_FRAME_BYTES,
-    PrefixSize, RIFF_HEADER_BYTES, SHORT_TYPE, WEBP_SIDE_BITS, XMP_EXTENSION_FIELDS_BYTES, XMP_EXTENSION_HEAD,
-    parse_prefix_size,
+    ANMF_HEADER_BYTES, CHUNK_HEADER_BYTES, EXIF_HEAD, JPEG_APP1, JPEG_DHT, JPEG_DQT, JPEG_SOS,
+    MAX_JPEG_FILE_HUFFMAN_TABLES, MAX_JPEG_HUFFMAN_TABLES, MAX_JPEG_QUANT_TABLES, MAX_JPEG_SEGMENTS,
+    MAX_JPEG_STRAY_BYTES, MAX_PNG_CHUNKS, MAX_PNG_EXIF_BYTES, MAX_WEBP_CHUNKS, MAX_WEBP_FRAMES, ORIENTATION_TAG,
+    PNG_CHUNK_FRAME_BYTES, PrefixSize, RIFF_HEADER_BYTES, SHORT_TYPE, WEBP_SIDE_BITS, parse_prefix_size,
 };
 
 pub(crate) const PNG: &[u8] = include_bytes!("../../test-images/pattern.png");
@@ -84,6 +81,7 @@ const ANIMATION_FLAG: u8 = 0x02;
 const JPEG_SOF2: u8 = 0xC2;
 const JPEG_SOF0: u8 = 0xC0;
 const JPEG_APP0: u8 = 0xE0;
+const JPEG_APP2: u8 = 0xE2;
 const JPEG_APP15: u8 = 0xEF;
 const JPEG_DNL: u8 = 0xDC;
 const OWN_JPEG_SEGMENTS: usize = 8;
@@ -249,11 +247,12 @@ fn the_png_decoder_skips_the_icc_profile_and_the_text_chunks() {
     assert!(decode_levels(&png, header, 0).is_ok());
 }
 
-// Catches a multi-scan JPEG counted at the bytes of its pixels only, beside which zune-jpeg grows its coefficients
-// through `resize`, sides counted short of the whole MCUs of a factor of 4 or of a vertical factor of 3, a baseline file
-// whose first scan leaves out a component counted as a plain one, and a plain JPEG counted with coefficients.
+// Catches a multi-scan JPEG counted at the bytes of its pixels only, a baseline file counted at the narrower
+// coefficients of a progressive one, sides counted short of the whole MCUs of a factor of 4 or of a vertical factor of
+// 3, a baseline file whose first scan leaves out a component counted as a plain one, and a plain JPEG counted with
+// coefficients.
 #[test]
-fn a_multi_scan_jpeg_counts_two_bytes_per_pixel_and_component_beside_its_pixels() {
+fn a_multi_scan_jpeg_counts_the_coefficients_of_its_picture_beside_its_pixels() {
     assert_eq!(
         parse_header(&with_jpeg_side(PROGRESSIVE_JPEG, 11_585)),
         Err(BrokenImage::InvalidSize {
@@ -263,51 +262,21 @@ fn a_multi_scan_jpeg_counts_two_bytes_per_pixel_and_component_beside_its_pixels(
     );
     let progressive = with_jpeg_side(PROGRESSIVE_JPEG, 4000);
     let baseline = with_one_component_scan(&progressive);
-    for file in [progressive, baseline] {
+    for (file, decoder_bytes) in [(progressive, 136_272_000), (baseline, 256_512_000)] {
         let header = parse_header(&file).unwrap();
         assert_eq!(header.format, ImageFormat::MultiScanJpeg);
-        assert_eq!(header.decoder_bytes, 2 * 4 * 4000 * 4008);
+        assert_eq!(header.decoder_bytes, decoder_bytes);
         assert_eq!(
             header.calculate_decoded_bytes(),
-            calculate_chain_bytes([4000; 2], 0) as u64 + 128_256_000
+            calculate_chain_bytes([4000; 2], 0) as u64 + u64::from(decoder_bytes)
         );
     }
     let past_an_mcu = parse_header(&with_jpeg_side(PROGRESSIVE_JPEG, 4001)).unwrap();
-    assert_eq!(past_an_mcu.decoder_bytes, 2 * 4 * 4032 * 4032);
+    assert_eq!(past_an_mcu.decoder_bytes, 17 * 4032 * 4032 / 2);
     let plain = parse_header(JPEG).unwrap();
     assert_eq!(plain.format, ImageFormat::Jpeg);
     assert_eq!(plain.decoder_bytes, 0);
     assert!(decode_levels(PROGRESSIVE_JPEG, parse_header(PROGRESSIVE_JPEG).unwrap(), 0).is_ok());
-}
-
-// Catches a walk that reads a length after FF 00, where zune-jpeg skips the 00 and reads the progressive frame behind
-// the next FF. That walk lands in an APP segment past the frame, on a baseline frame and a scan of every component.
-#[test]
-fn a_frame_marker_behind_a_stuffed_byte_counts_the_jpeg_as_multi_scan_past_a_decoy_in_an_app_segment() {
-    let frame = find_jpeg_segment(PROGRESSIVE_JPEG, JPEG_SOF2);
-    let scan = find_jpeg_segment(PROGRESSIVE_JPEG, JPEG_SOS);
-    let mut decoy_frame = PROGRESSIVE_JPEG[frame.clone()].to_vec();
-    decoy_frame[1] = JPEG_SOF0;
-    let stuffed = [0, 0xFF];
-    let walk_lands_at = frame.start + 2 + usize::from(u16::from_be_bytes([0xFF, JPEG_SOF2]));
-    let app_payload_at = frame.end + stuffed.len() + 4;
-    let filler = vec![0; walk_lands_at - app_payload_at];
-    let payload = [&filler[..], &decoy_frame, &PROGRESSIVE_JPEG[scan]].concat();
-    let app_len = (payload.len() as u16 + 2).to_be_bytes();
-    let app = [&[0xFF, JPEG_APP15][..], &app_len, &payload].concat();
-    let crafted = [
-        &PROGRESSIVE_JPEG[..frame.start + 1],
-        &stuffed,
-        &PROGRESSIVE_JPEG[frame.start + 1..frame.end],
-        &app,
-        &PROGRESSIVE_JPEG[frame.end..],
-    ]
-    .concat();
-    let header = parse_header(&crafted).unwrap();
-    assert_eq!(header.format, ImageFormat::MultiScanJpeg);
-    assert_eq!(header.decoder_bytes, 2 * 4 * 32 * 32);
-    let decode = |file| decode_levels(file, parse_header(file).unwrap(), 0).unwrap();
-    assert_eq!(decode(&crafted), decode(PROGRESSIVE_JPEG));
 }
 
 // Catches a cap of the marker walk off by one, a count that leaves out the segments or the tables of the file, and fill,
@@ -479,9 +448,8 @@ fn the_png_header_checks_the_crc_of_ihdr_plte_and_exif_and_the_decode_checks_eve
 }
 
 // Catches a prefix size that swaps the sides or misses the orientation, a walk that reads another SOF, IHDR or canvas
-// than the crates, a refusal of a prefix whose whole file parses, a frame past the limits that waits for its scan or its
-// image data, and a frame judged with the bytes of a multi-scan decoder ahead of its scan. A walk that panics on a cut or
-// a change fails it, since `parse_prefix_size` runs outside the guard.
+// than the crates, a refusal of a prefix whose whole file parses, and a frame past the limits that waits for its scan or
+// its image data. A walk that panics on a cut or a change fails it, since `parse_prefix_size` runs outside the guard.
 #[test]
 fn the_size_of_a_prefix_matches_the_header_of_the_whole_file() {
     let sof = find_jpeg_segment(JPEG, JPEG_SOF0);
@@ -499,20 +467,6 @@ fn the_size_of_a_prefix_matches_the_header_of_the_whole_file() {
     assert_eq!(parse_prefix_size(&large[..sof.end]), PrefixSize::MoreBytes);
     let large_size = parse_header(&large).unwrap().oriented_size();
     assert_eq!(parse_prefix_size(&large), PrefixSize::Size(large_size));
-    let multi_scan = with_jpeg_side(PROGRESSIVE_JPEG, 11_585);
-    let multi_scan_frame = find_jpeg_segment(&multi_scan, JPEG_SOF2);
-    let multi_scan_scan = find_jpeg_segment(&multi_scan, JPEG_SOS);
-    assert_eq!(
-        parse_prefix_size(&multi_scan[..multi_scan_frame.end]),
-        PrefixSize::MoreBytes
-    );
-    assert_eq!(
-        parse_prefix_size(&multi_scan[..multi_scan_scan.end]),
-        PrefixSize::Refused(BrokenHeader::InvalidSize {
-            width: 11_585,
-            height: 11_585
-        })
-    );
     let dnl = build_dnl_jpeg();
     assert_eq!(parse_header(&dnl).map(|header| header.size), Ok(PATTERN_SIZE));
     for len in 0..=dnl.len() {
@@ -1203,52 +1157,36 @@ fn find_png_chunk(png: &[u8], kind: [u8; 4]) -> Option<Range<usize>> {
     None
 }
 
-// Catches ICC chunks, Extended XMP segments and gain map records past their caps that reach zune-jpeg, which keeps each
-// of them ahead of the first scan and behind it, and a cap that refuses a file at it.
+// Catches a decoder that keeps the ICC profile or the Extended XMP of a JPEG, and a JPEG with more metadata than
+// an honest file that does not draw as the same picture without it.
 #[test]
-fn the_metadata_of_a_jpeg_stops_at_its_caps_ahead_of_and_behind_the_scan() {
-    let icc = |payload: usize| build_jpeg_segment(JPEG_APP2, &[ICC_HEAD, &[1, 1], &vec![7; payload]].concat());
-    let xmp = |payload: usize| {
-        let fields = [0; XMP_EXTENSION_FIELDS_BYTES];
-        build_jpeg_segment(JPEG_APP1, &[XMP_EXTENSION_HEAD, &fields, &vec![7; payload]].concat())
+fn a_jpeg_draws_without_the_metadata_around_its_scan() {
+    let icc = |number: u8, count: u8, len: usize| {
+        let body = [b"ICC_PROFILE\0", &[number, count][..], &vec![7; len]].concat();
+        build_jpeg_segment(JPEG_APP2, &body)
     };
-    let gain_map = |_| build_jpeg_segment(JPEG_APP2, &[GAIN_MAP_HEAD, &[0; GAIN_MAP_VERSION_BYTES]].concat());
-    let largest_icc = u16::MAX as usize - 2 - ICC_HEAD.len() - ICC_CHUNK_FIELDS_BYTES;
-    let largest_xmp = u16::MAX as usize - 2 - XMP_EXTENSION_HEAD.len() - XMP_EXTENSION_FIELDS_BYTES;
-    let build_bytes = |build: &dyn Fn(usize) -> Vec<u8>, total: usize, largest: usize| {
-        let full = total / largest;
-        let mut segments: Vec<u8> = (0..full).flat_map(|_| build(largest)).collect();
-        segments.extend(build(total - full * largest));
-        segments
+    let xmp = |total: u32, len: usize| {
+        let head = &b"http://ns.adobe.com/xmp/extension/\0"[..];
+        let fields = [&[b'A'; 32][..], &total.to_be_bytes(), &[0; 4]].concat();
+        build_jpeg_segment(JPEG_APP1, &[head, &fields, &vec![7; len]].concat())
     };
-    let build_count = |build: &dyn Fn(usize) -> Vec<u8>, count: usize, payload: usize| {
-        (0..count).flat_map(|_| build(payload)).collect::<Vec<u8>>()
-    };
-    let build = |name: &str, count: usize| match name {
-        "ICC chunks" => build_count(&icc, count, 1),
-        "ICC bytes" => build_bytes(&icc, count, largest_icc),
-        "XMP segments" => build_count(&xmp, count, 0),
-        "XMP bytes" => build_bytes(&xmp, count, largest_xmp),
-        _ => build_count(&gain_map, count, 0),
-    };
-    let caps = [
-        ("ICC chunks", MAX_JPEG_ICC_CHUNKS),
-        ("ICC bytes", MAX_JPEG_ICC_BYTES),
-        ("XMP segments", MAX_JPEG_EXTENDED_XMP_SEGMENTS),
-        ("XMP bytes", MAX_JPEG_EXTENDED_XMP_BYTES),
-        ("gain maps", MAX_JPEG_GAIN_MAPS),
-    ];
-    let eoi = JPEG.len() - 2;
-    for (name, cap) in caps {
-        for (count, is_kept) in [(cap, true), (cap + 1, false)] {
-            let segments = build(name, count);
-            let ahead = with_jpeg_segments(&segments);
-            assert_eq!(parse_header(&ahead).is_ok(), is_kept, "{name} {count} ahead");
-            let behind = [&JPEG[..eoi], &segments, &JPEG[eoi..]].concat();
-            let header = parse_header(&behind).unwrap();
-            let decoded = decode_levels(&behind, header, 0);
-            assert_eq!(decoded.is_ok(), is_kept, "{name} {count} behind");
-        }
+    let honest = with_jpeg_segments(&[icc(1, 1, 64), xmp(64, 64)].concat());
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(&honest), build_jpeg_options());
+    decoder.decode_headers().unwrap();
+    assert_eq!(decoder.icc_profile(), None);
+    assert_eq!(decoder.info().unwrap().extended_xmp, None);
+    let gain_map = build_jpeg_segment(JPEG_APP2, b"urn:iso:std:iso:ts:21496:-1\0\0\0\0\0");
+    let metadata = [
+        icc(1, 255, 65_000).repeat(300),
+        xmp(1, 0).repeat(1100),
+        gain_map.repeat(9),
+    ]
+    .concat();
+    let end = JPEG.len() - 2;
+    let behind = [&JPEG[..end], &metadata, &JPEG[end..]].concat();
+    let decode = |file: &[u8]| decode_levels(file, parse_header(file).unwrap(), 0);
+    for file in [honest, with_jpeg_segments(&metadata), behind] {
+        assert_eq!(decode(&file), decode(JPEG));
     }
 }
 

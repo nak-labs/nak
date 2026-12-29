@@ -233,9 +233,9 @@ zerocopy 0.8.63
     Copyright 2023 The Fuchsia Authors
 zeroize 1.9.1
     Copyright (c) 2018-2026 The RustCrypto Project Developers
-zune-core 0.5.3
+zune-core 0.5.6
     Copyright (c) zune-image developers
-zune-jpeg 0.5.16-rc3
+zune-jpeg 0.5.19
     Copyright (c) zune-image developers
 
 Permission is hereby granted, free of charge, to any
