@@ -3303,7 +3303,7 @@ fn a_page_built_again_keeps_the_ring_on_its_element() {
     let settings = SettingsState::default();
     view.build_page(&settings);
     let solver = view.solver();
-    let first = solver.find_next_focus(0, false).unwrap();
+    let first = solver.find_next_focus(&[], false).unwrap();
     view.show_keyboard_focus(first);
     view.focus_ring_index = Some(0);
     view.build_page(&settings);
@@ -3316,7 +3316,7 @@ fn a_page_built_again_keeps_the_ring_on_its_element() {
 fn rings_past_a_full_slot_count_as_dropped() {
     let mut view = open_guest("full-slot-rings", "paragraph");
     view.render(FrameContext::default(), &mut FrameTimings::default());
-    let link = view.solver().find_next_focus(0, false).unwrap();
+    let link = view.solver().find_next_focus(&[], false).unwrap();
     let view_rect = ClipRect::from_viewport(0, 0, 450, 520);
     let mut fonts = HostFonts::with_empty_system();
     let mut solve_into = |view: &mut View, capacity: usize| {
@@ -3342,7 +3342,7 @@ fn a_view_that_stops_running_or_fails_its_reload_loses_the_ring() {
     let mut view = open_showcase("stopped-ring");
     let mut timings = FrameTimings::default();
     view.render(FrameContext::default(), &mut timings);
-    let first = view.solver().find_next_focus(0, false).unwrap();
+    let first = view.solver().find_next_focus(&[], false).unwrap();
     view.show_keyboard_focus(first);
     view.state = ViewState::Throttled;
     view.update_keyboard_focus(false);

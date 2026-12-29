@@ -2238,7 +2238,7 @@ fn pass0_keeps_the_fields_in_tree_order_and_drops_a_focus_request_for_anything_e
     elements[0].parent_index = u32::MAX;
     let mut solver = LayoutSolver::new();
     arena.capture(&mut solver, &elements, 0).unwrap();
-    let steps = [false, true].map(|is_backward| solver.find_next_focus(1, is_backward));
+    let steps = [false, true].map(|is_backward| solver.find_next_focus(&[1], is_backward));
     assert_eq!(steps, [Some(3), Some(2)]);
 
     let request_focus = |arena: &mut TestArena, solver: &mut LayoutSolver, id: u64| {
@@ -2288,7 +2288,7 @@ fn tab_stops_once_per_focusable_id_and_stays_inside_the_last_open_modal() {
         let mut stops = Vec::new();
         let mut focused = 0;
         for _ in 0..4 {
-            focused = solver.find_next_focus(focused, is_backward).unwrap();
+            focused = solver.find_next_focus(&[focused], is_backward).unwrap();
             stops.push(focused);
         }
         stops
@@ -2310,7 +2310,7 @@ fn tab_stops_once_per_focusable_id_and_stays_inside_the_last_open_modal() {
     assert_eq!(solver.find_focusable_index(2), None);
     with_modal.truncate(9);
     arena.capture(&mut solver, &with_modal, 0).unwrap();
-    assert_eq!(solver.find_next_focus(2, false), None);
+    assert_eq!(solver.find_next_focus(&[2], false), None);
 
     arena.capture(&mut solver, &page, 0).unwrap();
     let mut prims = vec![GpuPrimitive::default(); PRIMITIVE_CAPACITY];
@@ -2338,6 +2338,65 @@ fn tab_stops_once_per_focusable_id_and_stays_inside_the_last_open_modal() {
     assert_eq!(find_focus_ring(&solver, 4, outside), None);
 }
 
+// Catches a Tab from a lost control that starts over at the first stop, a Shift+Tab that skips the stop before it or stays
+// on the control itself, a lost radio whose group Shift+Tab skips, a radio group that Shift+Tab enters at a radio that is
+// off, a start behind an open modal, and a Tab that starts over after a modal closed.
+#[test]
+fn tab_goes_on_from_the_nearest_stop_before_a_lost_control() {
+    let mut arena = TestArena::new();
+    let mut solver = LayoutSolver::new();
+    let element = |id, parent_index, role| UiElement {
+        id,
+        parent_index,
+        role,
+        width: 40,
+        height: 20,
+        ..Default::default()
+    };
+    let page = [
+        element(1, u32::MAX, 0),
+        element(2, 0, ROLE_BUTTON),
+        element(0, 0, ROLE_RADIO_GROUP),
+        element(4, 2, ROLE_RADIO),
+        element(5, 2, ROLE_RADIO),
+        element(6, 2, ROLE_RADIO),
+        element(7, 0, ROLE_BUTTON),
+        element(8, 0, ROLE_BUTTON),
+    ];
+    let mut capture = |solver: &mut LayoutSolver, change: &dyn Fn(&mut Vec<UiElement>)| {
+        let mut frame = page.to_vec();
+        frame[4].a11y_flags = A11Y_TOGGLED;
+        change(&mut frame);
+        arena.capture(solver, &frame, 0).unwrap();
+    };
+    let write_trail = |solver: &LayoutSolver, id| {
+        let mut trail = Vec::new();
+        solver.write_focus_trail(solver.find_focusable_index(id).unwrap(), &mut trail);
+        trail
+    };
+    let steps = |solver: &LayoutSolver, trail: &[u64]| {
+        [false, true].map(|is_backward| solver.find_next_focus(trail, is_backward))
+    };
+
+    capture(&mut solver, &|_| {});
+    let from_button = write_trail(&solver, 7);
+    let from_radio = write_trail(&solver, 5);
+    assert_eq!(steps(&solver, &from_button), [Some(8), Some(5)]);
+    capture(&mut solver, &|frame| frame[6].id = DISABLED_ID);
+    assert_eq!(steps(&solver, &from_button), [Some(8), Some(5)]);
+    capture(&mut solver, &|frame| frame[4] = element(DISABLED_ID, 2, ROLE_RADIO));
+    assert_eq!(steps(&solver, &from_radio), [Some(7), Some(4)]);
+    capture(&mut solver, &|frame| {
+        let mut modal = element(9, 0, ROLE_DIALOG);
+        modal.a11y_flags = A11Y_MODAL;
+        frame.splice(7..7, [modal, element(10, 7, ROLE_BUTTON), element(11, 7, ROLE_BUTTON)]);
+    });
+    assert_eq!(steps(&solver, &from_button), [Some(10), Some(11)]);
+    let from_modal = write_trail(&solver, 11);
+    capture(&mut solver, &|_| {});
+    assert_eq!(steps(&solver, &from_modal), [Some(8), Some(7)]);
+}
+
 // Catches a radio group that gets more than one Tab stop, drops a focused-but-not-yet-toggled radio back to the start of
 // the page on Tab, hides non-radio focusables inside a group or standalone radios outside one, leaks across nested groups
 // or modals, or fails to wrap arrow stepping across nested rows and disabled radios.
@@ -2358,7 +2417,7 @@ fn radio_groups_use_roving_tab_and_wrap_arrow_steps() {
         let mut stops = Vec::new();
         let mut focused = 0;
         for _ in 0..count {
-            focused = solver.find_next_focus(focused, is_backward).unwrap();
+            focused = solver.find_next_focus(&[focused], is_backward).unwrap();
             stops.push(focused);
         }
         stops
@@ -2398,10 +2457,10 @@ fn radio_groups_use_roving_tab_and_wrap_arrow_steps() {
     assert_eq!(walk(&solver, true, 6), [50, 40, 32, 23, 22, 10]);
     // Focusing an unselected radio (e.g. arrow key before guest updates A11Y_TOGGLED) keeps it as the group stop so
     // Tab advances in tree order without wrapping to the first stop.
-    assert_eq!(solver.find_next_focus(25, false), Some(31));
-    assert_eq!(solver.find_next_focus(25, true), Some(23));
-    assert_eq!(solver.find_next_focus(21, false), Some(23));
-    assert_eq!(solver.find_next_focus(32, false), Some(40));
+    assert_eq!(solver.find_next_focus(&[25], false), Some(31));
+    assert_eq!(solver.find_next_focus(&[25], true), Some(23));
+    assert_eq!(solver.find_next_focus(&[21], false), Some(23));
+    assert_eq!(solver.find_next_focus(&[32], false), Some(40));
 
     // Arrow stepping wraps across nested rows, skips disabled radios and non-radio controls.
     assert_eq!(solver.find_radio_group_step(21, false), Some((22, true)));
@@ -9741,11 +9800,11 @@ fn a_hidden_subtree_does_not_take_the_focus_a_scroll_or_a_watch_or_draw_its_laye
     let read_watch = |solver: &LayoutSolver| solver.build_watch_entry(watched, solver.place_key.unwrap());
     let visible = find_element(&solver, VISIBLE_BUTTON);
     solve_at(&mut solver, 700, 0);
-    assert_eq!(solver.find_next_focus(0, false), Some(MODAL_BUTTON));
+    assert_eq!(solver.find_next_focus(&[], false), Some(MODAL_BUTTON));
     assert_ne!(read_watch(&solver).width, 0);
     for view_w in [250, 240] {
         solve_at(&mut solver, view_w, 0);
-        assert_eq!(solver.find_next_focus(0, false), Some(VISIBLE_BUTTON));
+        assert_eq!(solver.find_next_focus(&[], false), Some(VISIBLE_BUTTON));
         assert!(solver.is_hidden_id(HIDDEN_BUTTON));
         let pane = solver.scroll_containers()[0];
         assert_eq!(solver.calculate_max_scroll(&pane), [0, 0]);

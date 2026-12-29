@@ -1,3 +1,9 @@
+## Unreleased
+
+### Fixed
+
+- `Tab` continues from the same place after the focused control is disabled or removed
+
 ## v0.3.0 (2026-12-30)
 
 ### Added

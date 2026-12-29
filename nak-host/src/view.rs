@@ -211,6 +211,10 @@ pub struct InputState {
     /// The anchor of the top layer with the focus when that anchor held `link_focus` as the layer took the focus, which
     /// Esc gives the link focus back to, or 0.
     pub link_anchor_id      : u64,
+    /// The element with the focus and the ones before it that take the focus, nearest first, where Tab and Shift+Tab start.
+    /// It stays when a frame disables or drops that element, so Tab goes on from its place, as from the sequential focus
+    /// navigation starting point of HTML. Every other change of the focus and a new page clear it.
+    pub focus_trail         : Vec<u64>,
 
     pub selection           : Option<TextSelection>,
     pub field_edit          : Option<FieldEdit>,
@@ -1438,8 +1442,12 @@ impl View {
         self.input.keyboard_focus = id;
         self.input.focus_ring_id = 0;
         self.focus_ring_index = None;
-        let index = (id != 0).then(|| self.solver.find_focusable_index(id)).flatten();
-        self.keep_focus_anchor(index, link_focus);
+        // A press on a text input gives it the focus first and then takes the keyboard focus away with 0
+        let focused_id = self.focused_id();
+        let index = (focused_id != 0)
+            .then(|| self.solver.find_focusable_index(focused_id))
+            .flatten();
+        self.keep_focus_place(index, link_focus);
     }
 
     // @INVARIANT A hue over black changes no byte of the color and no field of the solve key, so the kept solve goes
@@ -1676,7 +1684,7 @@ impl View {
         }
         self.input.focus_ring_id = 0;
         self.focus_ring_index = None;
-        self.keep_focus_anchor(input.map(|input| input.index), link_focus);
+        self.keep_focus_place(input.map(|input| input.index), link_focus);
         let old_field = mem::replace(&mut self.input.field_edit, new_field);
         if let Some(field) = old_field.filter(|field| field.id != id && is_running) {
             if field.pending_flags != 0 {
@@ -3946,6 +3954,7 @@ impl View {
     fn apply_navigation_scroll(&mut self, pending: PendingScroll) {
         if pending.resets {
             self.solver.restart_find();
+            self.input.focus_trail.clear();
         }
         let records = self.solver.scroll_containers();
         if pending.resets {
@@ -4560,13 +4569,15 @@ impl View {
             .filter(|_| self.is_running());
         if let Some(index) = index {
             self.focus_ring_index = (self.input.focus_ring_id != 0).then_some(index);
-            self.keep_focus_anchor(Some(index), self.input.link_focus);
+            self.keep_focus_place(Some(index), self.input.link_focus);
             return;
         }
         let has_ring = self.input.focus_ring_id != 0;
         let anchor = self.input.focus_anchor_id;
+        let trail = mem::take(&mut self.input.focus_trail);
         self.focus_field(0);
         self.set_keyboard_focus(0);
+        self.input.focus_trail = trail;
         // A top layer the guest closed with the focus inside gives the focus to its anchor, as Esc does
         let anchor_index = (anchor != 0 && self.is_running())
             .then(|| self.solver.find_focusable_index(anchor))
@@ -4582,12 +4593,16 @@ impl View {
     }
 
     // Keeps the anchor of the top layer that holds the focus at `index`, which takes the focus when the guest closes that
-    // layer, and whether that anchor held the link focus `link_focus` the focus came from
-    fn keep_focus_anchor(&mut self, index: Option<usize>, link_focus: u64) {
+    // layer, whether that anchor held the link focus `link_focus` the focus came from, and the start of the next Tab
+    fn keep_focus_place(&mut self, index: Option<usize>, link_focus: u64) {
         let anchor = index.map_or(0, |index| self.solver.find_layer_anchor_id(index));
         let held_link = anchor == link_focus || anchor == self.input.link_anchor_id;
         self.input.link_anchor_id = if anchor != 0 && held_link { anchor } else { 0 };
         self.input.focus_anchor_id = anchor;
+        self.input.focus_trail.clear();
+        if let Some(index) = index {
+            self.solver.write_focus_trail(index, &mut self.input.focus_trail);
+        }
     }
 
     // The selection of the page, `None` while it selects no text, as one from a frame of another length
@@ -4602,7 +4617,7 @@ impl View {
         }
         self.input.focus_ring_id = id;
         self.focus_ring_index = self.solver.find_focusable_index(id);
-        self.keep_focus_anchor(self.focus_ring_index, link_focus);
+        self.keep_focus_place(self.focus_ring_index, link_focus);
         if let Some(index) = self.focus_ring_index {
             self.input.key_scroll_id = self.collect_scroll_ids(index).first().copied();
         }

@@ -7478,6 +7478,41 @@ fn a_wheel_reaches_the_guest_only_over_a_page_that_cannot_scroll() {
     assert!(!shell.view(0).input.queue.has_waking_events());
 }
 
+// Catches a Tab that starts over at the first control or skips one after the guest dropped the control with the focus,
+// and a Tab on a new page that starts from the place of the link that opened it.
+#[test]
+fn tab_goes_on_after_a_closed_banner_and_starts_over_on_a_new_page() {
+    let files = GuestFiles::write("tab_after_a_loss", 1);
+    let mut buffers = FrameBuffers::new();
+    let mut shell = open_workspace_guest(&files, "showcase");
+    buffers.draw(&mut shell);
+    for control in ["warning_toggle", "dismiss_warning"] {
+        shell.view_mut(0).show_keyboard_focus(id(control));
+        assert!(shell.press_keyboard_focus(1280, 800));
+        buffers.draw(&mut shell);
+        buffers.draw(&mut shell);
+    }
+    let find_next =
+        |shell: &Shell, trail: &[u64], is_backward| shell.view(0).solver().find_next_focus(trail, is_backward);
+    let view = shell.view(0);
+    assert_eq!(view.focused_id(), 0);
+    let before = find_next(&shell, &view.input.focus_trail, true);
+    assert_eq!(before, Some(id("warning_toggle")));
+    shell.move_keyboard_focus(false);
+    assert_eq!(shell.view(0).focused_id(), id("danger_toggle"));
+
+    shell.view_mut(0).show_keyboard_focus(id("open_gallery"));
+    shell.view_mut(0).mark_link_focus();
+    assert!(shell.press_focused_link(1280, 800));
+    buffers.draw(&mut shell);
+    buffers.draw(&mut shell);
+    assert_eq!(read_file_route(&shell), "/gallery");
+    assert_eq!(shell.view(0).focused_id(), 0);
+    let first = find_next(&shell, &[], false);
+    shell.move_keyboard_focus(false);
+    assert_eq!(Some(shell.view(0).focused_id()), first);
+}
+
 // Catches a wheel near the top edge of a focused text area that reaches the guest, because the area was looked for at the
 // pointer moved up and left by the corner of the View.
 #[test]
@@ -7789,7 +7824,7 @@ fn tab_walks_the_controls_of_a_guest_and_enter_or_space_presses_the_one_with_foc
     assert!(shell.move_keyboard_focus(false));
     let first = shell.view(0).focused_id();
     let solver = shell.view(0).solver();
-    assert_eq!(Some(first), solver.find_next_focus(0, false));
+    assert_eq!(Some(first), solver.find_next_focus(&[], false));
     assert!(shell.view(0).input.field_edit.is_none());
 
     let max_scroll_y = shell.view(0).calculate_root_max_scroll();
@@ -7951,7 +7986,7 @@ fn about_settings_radio_arrows_keep_focus_and_update_settings() {
     assert_ne!(after_group, 0);
     assert_ne!(after_group, auto_hide);
     assert_ne!(after_group, always);
-    assert_ne!(after_group, shell.view(0).solver().find_next_focus(0, false).unwrap());
+    assert_ne!(after_group, shell.view(0).solver().find_next_focus(&[], false).unwrap());
 }
 
 // Catches a zoom slider of the settings page that zooms the page under the pointer during a drag, a thumb that stays at
@@ -8240,7 +8275,7 @@ fn a_press_gives_its_control_the_keyboard_focus_without_a_ring() {
     assert_eq!(shell.view(0).read_root_scroll(), scroll);
 
     click_view_element(&mut shell, &mut buffers, SHOWCASE_PRIMARY);
-    let after_primary = shell.view(0).solver().find_next_focus(SHOWCASE_PRIMARY, false);
+    let after_primary = shell.view(0).solver().find_next_focus(&[SHOWCASE_PRIMARY], false);
     assert!(shell.move_keyboard_focus(false));
     assert_eq!(Some(shell.view(0).focused_id()), after_primary);
 

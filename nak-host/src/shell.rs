@@ -6227,7 +6227,7 @@ impl Shell {
         // @INVARIANT A frame adopted before the key is solved first, so an element its compaction hides does not take the focus
         self.solve_view_hit_test(index);
         let view = self.view(index);
-        let next = view.solver().find_next_focus(view.focused_id(), is_backward);
+        let next = view.solver().find_next_focus(&view.input.focus_trail, is_backward);
         if let Some(id) = next {
             let is_text_input = view.solver().find_text_input(id).is_some();
             self.focus_field(index, if is_text_input { id } else { 0 });

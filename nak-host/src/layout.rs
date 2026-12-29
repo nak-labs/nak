@@ -2202,50 +2202,63 @@ impl LayoutSolver {
         self.calculate_focus_scope_outside(&self.collect_hidden_spans())
     }
 
-    /// The element `Tab` or `Shift+Tab` moves the focus to from `focused_id`, inside the focus scope and with one stop
-    /// for each id, one stop per `ROLE_RADIO_GROUP`, the first or the last one when `focused_id` is 0 or outside the
-    /// scope, and `None` when the scope does not contain any.
-    pub fn find_next_focus(&self, focused_id: u64, is_backward: bool) -> Option<u64> {
+    /// The element `Tab` or `Shift+Tab` moves the focus to, inside the focus scope and with one stop for each id and for
+    /// each `ROLE_RADIO_GROUP`, or `None` when the scope does not contain any. `trail` is the list of `write_focus_trail`,
+    /// and the move starts from its first id that still takes the focus. Without one it goes to the first or the last stop.
+    pub fn find_next_focus(&self, trail: &[u64], is_backward: bool) -> Option<u64> {
         let focusables = self.collect_focusables();
+        let start = (trail.iter()).find_map(|&id| focusables.iter().find(|stop| stop.id == id));
+        let has_focus = start.is_some_and(|start| trail.first() == Some(&start.id));
         let mut group_stops: HashMap<usize, (u8, u64)> = HashMap::new();
         for stop in &focusables {
             let Some(group) = stop.radio_group else {
                 continue;
             };
-            let priority = if focused_id != 0 && stop.id == focused_id {
-                3
-            } else if stop.is_toggled {
-                2
-            } else {
-                1
+            let priority = match start {
+                Some(start) if has_focus && start.id == stop.id => 3,
+                _ if stop.is_toggled => 2,
+                Some(start) if start.id == stop.id => 1,
+                _ => 0,
             };
             match group_stops.get_mut(&group) {
                 None => {
                     group_stops.insert(group, (priority, stop.id));
                 }
-                Some(entry) if priority > entry.0 || (priority == 1 && entry.0 == 1 && is_backward) => {
+                Some(entry) if priority > entry.0 || (priority == 0 && entry.0 == 0 && is_backward) => {
                     *entry = (priority, stop.id);
                 }
                 Some(_) => {}
             }
         }
-        let stops: Vec<u64> = focusables
-            .into_iter()
-            .filter(|stop| {
-                stop.radio_group
-                    .is_none_or(|group| group_stops.get(&group).is_some_and(|&(_, stop_id)| stop_id == stop.id))
-            })
+        let find_stop_id = |stop: &FocusableStop| stop.radio_group.map_or(stop.id, |group| group_stops[&group].1);
+        let stops: Vec<u64> = (focusables.iter())
+            .filter(|stop| find_stop_id(stop) == stop.id)
             .map(|stop| stop.id)
             .collect();
         let count = stops.len();
-        let position = stops.iter().position(|&id| id == focused_id);
+        let position = start
+            .map(find_stop_id)
+            .and_then(|start_id| stops.iter().position(|&id| id == start_id));
         let next = match (position, is_backward) {
             (None, false) => 0,
             (None, true) => count.checked_sub(1)?,
             (Some(position), false) => (position + 1) % count,
-            (Some(position), true) => (position + count - 1) % count,
+            (Some(position), true) if has_focus => (position + count - 1) % count,
+            // The element that had the focus is gone, so the stop before it is the start itself
+            (Some(position), true) => position,
         };
         stops.get(next).copied()
+    }
+
+    /// Writes the id of the element `index` and of each element before it that takes the focus, nearest first, for
+    /// `find_next_focus`. The controls behind an open modal are in the list too, so Tab goes on from them once it closes.
+    pub fn write_focus_trail(&self, index: usize, trail: &mut Vec<u64>) {
+        let elements = self.frame.elements()[..=index].iter().rev();
+        trail.extend(
+            elements
+                .filter(|element| is_focusable(element))
+                .map(|element| element.id),
+        );
     }
 
     /// The index of the first element `id` inside the focus scope that takes the focus, outside the top layers the last
