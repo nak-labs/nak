@@ -243,3 +243,21 @@ jobs:
 
       - name: Check
         run: cargo check --workspace --all-targets
+
+  # The one check the rules of main require. A job is skipped when one it needs fails, and GitHub counts it as passed
+  ci:
+    if: always()
+    needs: [changes, linux, windows, dependencies, minimal-versions]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed, or was skipped because the code did not change
+        env:
+          CODE: ${{ needs.changes.outputs.code }}
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for result in $RESULTS; do
+            if [ "$result" != success ] && [ "$CODE$result" != falseskipped ]; then
+              exit 1
+            fi
+          done
