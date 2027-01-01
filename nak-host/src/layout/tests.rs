@@ -8071,6 +8071,52 @@ fn a_new_scale_with_tracks_converts_what_the_guest_wrote_and_solves_like_a_new_s
     }
 }
 
+#[test]
+fn resolve_cq_logical_element_interpolates_only_flagged_lengths_in_logical_pixels() {
+    let build = |solver: &mut LayoutSolver, scale_permille: u16| {
+        solver.set_scale(scale_permille);
+        let mut ui = solver.begin_host_frame(0);
+        ui.container(Style::new().col().w(400).h(400).cq_track(200, 600), |ui| {
+            ui.text(
+                Style::new()
+                    .cq_linear()
+                    .cq_font_size(16, 20)
+                    .cq_pad(4, 12)
+                    .cq_gap(2, 10),
+                "fluid",
+            );
+            ui.container(Style::new().cq_linear().cq_pad(0, 8), |ui| {
+                ui.text(Style::new(), "default font");
+            });
+        });
+    };
+    for scale_permille in [DEFAULT_SCALE_PERMILLE, 1250] {
+        let mut solver = LayoutSolver::new();
+        build(&mut solver, scale_permille);
+        let viewport = ClipRect::from_viewport(
+            0,
+            0,
+            to_device_px(400, scale_permille) as i32,
+            to_device_px(400, scale_permille) as i32,
+        );
+        solve_view(&mut solver, viewport, 0);
+
+        let mut fluid = solver.restore_written_element(1);
+        let progress = solver.resolve_cq_logical_element(1, &mut fluid);
+        assert_eq!(progress, Some(CQ_PROGRESS_ONE / 2), "scale {scale_permille}");
+        assert_eq!(fluid.font_size & FONT_PX_MASK, 18, "scale {scale_permille}");
+        assert_eq!(fluid.padding, [8; 4], "scale {scale_permille}");
+        assert_eq!(fluid.gap, 6, "scale {scale_permille}");
+
+        let mut unflagged_font = solver.restore_written_element(2);
+        let written_font = unflagged_font.font_size;
+        let progress = solver.resolve_cq_logical_element(2, &mut unflagged_font);
+        assert_eq!(progress, Some(CQ_PROGRESS_ONE / 2), "scale {scale_permille}");
+        assert_eq!(unflagged_font.padding, [4; 4], "scale {scale_permille}");
+        assert_eq!(unflagged_font.font_size, written_font, "scale {scale_permille}");
+    }
+}
+
 // Catches a track that writes the height of its capture back over a height of the View after a resize, and a `cq_h` under
 // a height of the View that moves the height along the track.
 #[test]

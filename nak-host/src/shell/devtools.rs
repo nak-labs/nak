@@ -661,7 +661,8 @@ fn write_elements_rows(
     };
     let view = &tab.views[inspected.view_index];
     let solver = view.solver();
-    let element = solver.restore_written_element(inspected.element_index);
+    let mut element = solver.restore_written_element(inspected.element_index);
+    let cq_progress = solver.resolve_cq_logical_element(inspected.element_index, &mut element);
     let rect = solver.node_rect(inspected.element_index);
     let scale_permille = view.scale_permille();
     write_row(
@@ -682,7 +683,7 @@ fn write_elements_rows(
     write_row(ui, "scale", format_args!("{percent} %"));
     let zoom_pct = view.zoom_pct().unwrap_or(default_zoom_pct);
     write_row(ui, "zoom", format_args!("{zoom_pct} %"));
-    if let Some(progress) = solver.find_cq_progress(inspected.element_index) {
+    if let Some(progress) = cq_progress {
         let percent = u64::from(progress) * 100 / u64::from(CQ_PROGRESS_ONE);
         write_row(ui, "cq progress", format_args!("{percent} %"));
     }
@@ -1555,6 +1556,58 @@ mod tests {
         assert_eq!(read_row("rect"), "x 0, y 0, w 200, h 40");
         assert_eq!(read_row("scale"), "125 %");
         assert_eq!(read_row("padding"), "top 8, right 8, bottom 8, left 8");
+    }
+
+    #[test]
+    fn the_elements_tab_reports_resolved_logical_cq_font_sizes_across_widths_and_scales() {
+        let mut fonts = HostFonts::with_empty_system();
+        let mut view = View::from_page(crate::pages::HostPage::Home);
+        for scale_permille in [DEFAULT_SCALE_PERMILLE, 1250] {
+            view.set_scale(scale_permille);
+            let ctx = FrameContext {
+                scale_permille,
+                ..FrameContext::default()
+            };
+            view.render(ctx, &mut FrameTimings::default());
+            let mut results = Vec::new();
+            for logical_w in [720_i64, 1320, 1920] {
+                let device_w = to_device_px(logical_w as u32, scale_permille) as i32;
+                let device_h = to_device_px(900, scale_permille) as i32;
+                let pane = ClipRect::from_viewport(0, 0, device_w, device_h);
+                view.solve(pane, -1, -1, &mut fonts, &mut []);
+                let solver = view.solver();
+                let element_index = (0..solver.elements().len())
+                    .find(|&index| {
+                        let written = solver.restore_written_element(index);
+                        solver.find_cq_progress(index).is_some()
+                            && (written.font_size & FONT_PX_MASK) == 20
+                            && solver.frame_text(index) == "We can't wait to see what you build. Join us!"
+                    })
+                    .expect("home page has a fluid line with 20 px ceiling");
+                let inspected = InspectedElement {
+                    serial: 0,
+                    view_index: 0,
+                    element_index,
+                };
+                let mut rows = LayoutSolver::new();
+                let mut ui = rows.begin_host_frame(0);
+                let tmp_tab = Tab::new(0, view);
+                ui.container(Style::new().col(), |ui| {
+                    write_elements_rows(ui, &tmp_tab, Some(inspected), DEFAULT_ZOOM_PCT);
+                });
+                let mut tmp_tab = tmp_tab;
+                view = tmp_tab.views.pop().unwrap();
+                let texts: Vec<&str> = (0..rows.elements().len()).map(|index| rows.frame_text(index)).collect();
+                let read_row = |key: &str| texts[texts.iter().position(|&text| text == key).unwrap() + 1];
+                results.push((read_row("cq progress").to_owned(), read_row("font").to_owned()));
+            }
+            assert_eq!(results[0].0, "0 %", "scale {scale_permille}");
+            assert_eq!(results[0].1, "16 px", "scale {scale_permille}");
+            assert_eq!(results[1].0, "50 %", "scale {scale_permille}");
+            assert_eq!(results[1].1, "18 px", "scale {scale_permille}");
+            assert_eq!(results[2].0, "100 %", "scale {scale_permille}");
+            assert_eq!(results[2].1, "20 px", "scale {scale_permille}");
+        }
     }
 
     fn build_window_timings(frame_us: f64, guest_instructions: u32) -> FrameTimings {

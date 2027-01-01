@@ -2464,6 +2464,30 @@ impl LayoutSolver {
         self.frame.find_cq_node(index).map(|node| node.progress)
     }
 
+    /// Writes the logical lengths of element `index` at its last track progress into `element`, which must hold the
+    /// element's written logical lengths (from `restore_written_element`). Returns the track progress in 16.16 when
+    /// `index` follows a track.
+    pub fn resolve_cq_logical_element(&self, index: usize, element: &mut UiElement) -> Option<u32> {
+        if !self.frame.holds_cq_lengths {
+            return None;
+        }
+        let node = self.frame.find_cq_node(index)?;
+        let ext_words = self.frame.logical_ext_words();
+        let ext_index = self.frame.logical_elements()[index].ext_index;
+        if let Some(block) = find_layout_block(ext_words, ext_index, EXT_CQ_LERP) {
+            let full = CqLengths::from_element(element);
+            let floor = CqLengths::from_floor_block(&ext_words[block..], node.flags, DEFAULT_SCALE_PERMILLE, &full);
+            let resolved = CqNode { floor, full, ..*node };
+            let font_px_26_6 = resolved.calculate_font_px_26_6();
+            let saved_font_size = element.font_size;
+            resolved.calculate_lengths(font_px_26_6).write_into(node.flags, element);
+            if (node.flags & CQ_LERP_FONT_SIZE) == 0 {
+                element.font_size = saved_font_size;
+            }
+        }
+        Some(node.progress)
+    }
+
     pub fn clear(&mut self) {
         self.compact.clear();
         self.frame.clear();
